@@ -62,9 +62,9 @@
             return new Date(d.getTime() - tzOffset).toISOString().split('T')[0];
         };
 
-        const isOrderActive = (status) => !['Lunas', 'Batal'].includes(status);
-        const isOrderArchived = (status) => ['Lunas', 'Batal'].includes(status);
-        const isSpanningStatus = (status) => [
+        const isOrderArchived = (status) => ['Lunas', 'Batal', 'Kunjungan Awal (Lanjut)'].includes(status);
+        const isOrderActive = (status) => !isOrderArchived(status);
+        const isOnProgressStatus = (status) => [
             'Penawaran',
             'Pending/Tunggu Sparepart',
             'Pengerjaan Lanjutan',
@@ -72,6 +72,16 @@
             'Selesai (Belum Bayar)',
             'Komplain (Tindak Lanjut Garansi)'
         ].includes(status);
+
+        const TECH_FIELD_STATUSES = [
+            { value: 'Proses', label: 'Sedang Proses' },
+            { value: 'Selesai (Belum Bayar)', label: 'Selesai Pengerjaan' },
+            { value: 'Pending/Tunggu Sparepart', label: 'Pending / Tunggu Part' },
+            { value: 'Pengerjaan Lanjutan', label: 'Pengerjaan Lanjutan' },
+            { value: 'Penawaran', label: 'Ajukan Penawaran' },
+            { value: 'Jadwal Ulang', label: 'Jadwal Ulang' },
+            { value: 'Komplain (Tindak Lanjut Garansi)', label: 'Tindak Lanjut Garansi' }
+        ];
 
         const extractStartMinutes = (timeStr) => {
             if (!timeStr) return 9999;
@@ -148,15 +158,20 @@
 
             const [dashTimeFilter, setDashTimeFilter] = useState(() => localStorage.getItem('svk_dashTimeFilter') || 'semua');
             const [jadwalViewLayout, setJadwalViewLayout] = useState(() => localStorage.getItem('svk_jadwalViewLayout') || 'calendar');
-            const [jadwalViewMode, setJadwalViewMode] = useState(() => localStorage.getItem('svk_jadwalViewMode') || 'semua');
             const [jadwalFilterTech, setJadwalFilterTech] = useState(() => localStorage.getItem('svk_jadwalFilterTech') || '');
             const [jadwalFilterStatus, setJadwalFilterStatus] = useState(() => localStorage.getItem('svk_jadwalFilterStatus') || '');
             const [jadwalFilterVendor, setJadwalFilterVendor] = useState(() => localStorage.getItem('svk_jadwalFilterVendor') || '');
             const [jadwalSearch, setJadwalSearch] = useState(() => localStorage.getItem('svk_jadwalSearch') || '');
             const [calendarViewMode, setCalendarViewMode] = useState(() => localStorage.getItem('svk_calendarViewMode') || 'week');
             const [calendarDate, setCalendarDate] = useState(new Date());
+            const [showArchivedList, setShowArchivedList] = useState(false);
 
             const [techActiveTab, setTechActiveTab] = useState('tugas');
+            const [techListFilter, setTechListFilter] = useState('aktif');
+            const [techExpandedOrderId, setTechExpandedOrderId] = useState(null);
+            const [techFormStatus, setTechFormStatus] = useState('Proses');
+            const [techFormNotes, setTechFormNotes] = useState('');
+
             const [sparepartSearch, setSparepartSearch] = useState('');
             const [selectedSparepartUnit, setSelectedSparepartUnit] = useState(null);
             const [unitDetailSearch, setUnitDetailSearch] = useState('');
@@ -184,6 +199,8 @@
             const [selectedOrder, setSelectedOrder] = useState(null);
             const [modalParts, setModalParts] = useState([]);
             const [orderUnitInput, setOrderUnitInput] = useState('');
+            const [editOrderDate, setEditOrderDate] = useState('');
+            const [splitOnDateChange, setSplitOnDateChange] = useState(true);
             const [showUnitPickerList, setShowUnitPickerList] = useState(false);
             const [saveSuccessBadge, setSaveSuccessBadge] = useState(false);
             const [quickViewOrder, setQuickViewOrder] = useState(null);
@@ -212,7 +229,6 @@
             useEffect(() => { localStorage.setItem('svk_activeTab', activeTab); }, [activeTab]);
             useEffect(() => { localStorage.setItem('svk_dashTimeFilter', dashTimeFilter); }, [dashTimeFilter]);
             useEffect(() => { localStorage.setItem('svk_jadwalViewLayout', jadwalViewLayout); }, [jadwalViewLayout]);
-            useEffect(() => { localStorage.setItem('svk_jadwalViewMode', jadwalViewMode); }, [jadwalViewMode]);
             useEffect(() => { localStorage.setItem('svk_jadwalFilterTech', jadwalFilterTech); }, [jadwalFilterTech]);
             useEffect(() => { localStorage.setItem('svk_jadwalFilterStatus', jadwalFilterStatus); }, [jadwalFilterStatus]);
             useEffect(() => { localStorage.setItem('svk_jadwalFilterVendor', jadwalFilterVendor); }, [jadwalFilterVendor]);
@@ -345,6 +361,10 @@
             const isPublicSchedule = role === 'public_schedule';
             const isAdmin = role === 'admin';
 
+            const getOrderTotal = (order) => {
+                return (order.order_parts || []).reduce((sum, p) => sum + (p.is_estimate ? 0 : Number(p.price || 0)), 0);
+            };
+
             const kasBerjalan = useMemo(() => {
                 return transactions
                     .filter(t => t.category === 'Kas Berjalan')
@@ -389,6 +409,25 @@
                 return `${appUrl}?invoice=${orderId}`;
             };
 
+            const buildClientChatWaUrl = (o) => {
+                const cleanPhone = getCleanPhone(o.phone);
+                if (!cleanPhone) return '';
+                const msg = `Halo Kak/Bapak/Ibu *${o.customer}*, kami dari *SERVISIKA* ingin mengonfirmasi layanan servis untuk unit *${o.unit || 'alat fitness'}*.`;
+                return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`;
+            };
+
+            const buildClientInvoiceWaUrl = (o) => {
+                const cleanPhone = getCleanPhone(o.phone);
+                if (!cleanPhone) return '';
+                const isPenawaran = o.status === 'Penawaran';
+                const docLabel = isPenawaran ? 'Penawaran Harga' : 'Invoice';
+                const invLink = generateInvoiceLink(o.id);
+                const totalStr = formatRupiah(getOrderTotal(o));
+                const dateStr = o.date ? new Date(o.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }) : '-';
+                const msg = `Halo Kak/Bapak/Ibu *${o.customer}*,\n\nBerikut kami kirimkan *${docLabel} SERVISIKA*:\n• *No:* ${o.order_id_text || '-'}\n• *Tanggal:* ${dateStr}\n• *Unit:* ${o.unit || '-'}\n• *Total:* ${totalStr}\n\nSilakan buka rincian lengkap melalui link berikut:\n${invLink}\n\nTerima kasih telah mempercayakan perawatan alat fitness Anda kepada *SERVISIKA*.`;
+                return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`;
+            };
+
             const buildTechWaUrl = (o, techObj) => {
                 if (!techObj) return '';
                 const techPhone = getCleanPhone(techObj.phone);
@@ -411,15 +450,20 @@
                 setSelectedOrder(order);
                 setModalParts(order.order_parts && order.order_parts.length > 0 ? order.order_parts : []);
                 setOrderUnitInput(order.unit || '');
+                setEditOrderDate(order.date || getLocalDateString(new Date()));
+                setSplitOnDateChange(true);
                 setShowUnitPickerList(false);
                 setSaveSuccessBadge(false);
                 setShowOrderModal(true);
             };
 
             const openNewOrder = (presetDate = '') => {
-                setSelectedOrder(presetDate ? { __isNew: true, date: presetDate } : null);
+                const targetDate = presetDate || getLocalDateString(new Date());
+                setSelectedOrder(presetDate ? { __isNew: true, date: targetDate } : null);
                 setModalParts([{ name: 'Jasa Layanan Servis Kunjungan', price: 250000, warranty_months: 0, is_estimate: false, estimate_text: '' }]);
                 setOrderUnitInput('');
+                setEditOrderDate(targetDate);
+                setSplitOnDateChange(false);
                 setShowUnitPickerList(false);
                 setSaveSuccessBadge(false);
                 setShowOrderModal(true);
@@ -592,7 +636,7 @@
                 const customer = formData.get('customer') ?? selectedOrder.customer;
                 const address = formData.get('address') ?? selectedOrder.address;
                 const phone = formData.get('phone') ?? selectedOrder.phone;
-                const date = formData.get('date') ?? selectedOrder.date;
+                const date = editOrderDate || formData.get('date') || selectedOrder.date;
                 const technician_name = formData.get('technician') ?? selectedOrder.technician_name;
                 const time_estimate = formData.get('time_estimate') ?? selectedOrder.time_estimate ?? '';
                 const unit = (orderUnitInput ?? formData.get('unit') ?? selectedOrder.unit ?? '').trim();
@@ -600,41 +644,96 @@
                 const maps_link = formData.get('maps_link') ?? selectedOrder.maps_link ?? '';
                 const vendor_name = formData.get('vendor_name') ?? selectedOrder.vendor_name ?? '';
 
+                const buildPartsPayload = (orderId) => modalParts.filter(p => (p.name || '').trim() !== '').map(p => {
+                    const isNeg = Number(p.price) < 0 || (p.price ?? '').toString().trim().startsWith('-');
+                    const absPrice = parseCurrency(p.price);
+                    return {
+                        order_id: orderId,
+                        name: p.name.trim(),
+                        price: isNeg ? -absPrice : absPrice,
+                        warranty_months: Number(p.warranty_months || 0),
+                        is_estimate: Boolean(p.is_estimate),
+                        estimate_text: p.estimate_text || ''
+                    };
+                });
+
                 try {
-                    const { error: updErr } = await supabase.from('orders').update({
-                        status, notes, customer, address, phone, date,
-                        technician_name, time_estimate, unit, issue, maps_link, vendor_name
-                    }).eq('id', selectedOrder.id);
-                    if (updErr) throw updErr;
+                    const isDateChanged = Boolean(selectedOrder.date && date && date !== selectedOrder.date);
+                    let targetOrderId = selectedOrder.id;
 
-                    await supabase.from('order_parts').delete().eq('order_id', selectedOrder.id);
-                    const partsToInsert = modalParts.filter(p => (p.name || '').trim() !== '').map(p => {
-                        const isNeg = Number(p.price) < 0 || (p.price ?? '').toString().trim().startsWith('-');
-                        const absPrice = parseCurrency(p.price);
-                        return {
-                            order_id: selectedOrder.id,
-                            name: p.name.trim(),
-                            price: isNeg ? -absPrice : absPrice,
-                            warranty_months: Number(p.warranty_months || 0),
-                            is_estimate: Boolean(p.is_estimate),
-                            estimate_text: p.estimate_text || ''
-                        };
-                    });
-                    if (partsToInsert.length > 0) {
-                        await supabase.from('order_parts').insert(partsToInsert);
-                    }
+                    if (isDateChanged && splitOnDateChange) {
+                        const { error: oldErr } = await supabase
+                            .from('orders')
+                            .update({ status: 'Kunjungan Awal (Lanjut)' })
+                            .eq('id', selectedOrder.id);
+                        if (oldErr) throw oldErr;
 
-                    if (status === 'Lunas' && selectedOrder.status !== 'Lunas') {
-                        const totalAmount = partsToInsert.reduce((sum, p) => sum + (p.is_estimate ? 0 : p.price), 0);
-                        if (totalAmount > 0) {
-                            const newTrx = {
-                                date: getLocalDateString(new Date()),
-                                type: 'in',
-                                category: 'Kas Berjalan',
-                                amount: totalAmount,
-                                description: `Pelunasan Order: ${customer} (${selectedOrder.order_id_text})`
-                            };
-                            await supabase.from('transactions').insert([newTrx]);
+                        const nextStatus = status === 'Kunjungan Awal (Lanjut)' ? 'Pengerjaan Lanjutan' : status;
+                        const newOrderCode = 'ORD-' + Math.floor(1000 + Math.random() * 9000);
+                        const { data: insertedData, error: insErr } = await supabase
+                            .from('orders')
+                            .insert([{
+                                date,
+                                status: nextStatus,
+                                notes,
+                                customer,
+                                address,
+                                phone,
+                                technician_name,
+                                time_estimate,
+                                unit,
+                                issue,
+                                maps_link,
+                                vendor_name,
+                                order_id_text: newOrderCode
+                            }])
+                            .select();
+                        if (insErr) throw insErr;
+
+                        if (insertedData && insertedData[0]) {
+                            targetOrderId = insertedData[0].id;
+                            const partsToInsert = buildPartsPayload(targetOrderId);
+                            if (partsToInsert.length > 0) {
+                                await supabase.from('order_parts').insert(partsToInsert);
+                            }
+                            if (nextStatus === 'Lunas') {
+                                const totalAmount = partsToInsert.reduce((sum, p) => sum + (p.is_estimate ? 0 : p.price), 0);
+                                if (totalAmount > 0) {
+                                    await supabase.from('transactions').insert([{
+                                        date: getLocalDateString(new Date()),
+                                        type: 'in',
+                                        category: 'Kas Berjalan',
+                                        amount: totalAmount,
+                                        description: `Pelunasan Order: ${customer} (${newOrderCode})`
+                                    }]);
+                                }
+                            }
+                        }
+                        showToast(`Kunjungan awal (${selectedOrder.date}) diubah jadi abu-abu & Invoice baru dibuat untuk ${date}!`);
+                    } else {
+                        const { error: updErr } = await supabase.from('orders').update({
+                            status, notes, customer, address, phone, date,
+                            technician_name, time_estimate, unit, issue, maps_link, vendor_name
+                        }).eq('id', selectedOrder.id);
+                        if (updErr) throw updErr;
+
+                        await supabase.from('order_parts').delete().eq('order_id', selectedOrder.id);
+                        const partsToInsert = buildPartsPayload(selectedOrder.id);
+                        if (partsToInsert.length > 0) {
+                            await supabase.from('order_parts').insert(partsToInsert);
+                        }
+
+                        if (status === 'Lunas' && selectedOrder.status !== 'Lunas') {
+                            const totalAmount = partsToInsert.reduce((sum, p) => sum + (p.is_estimate ? 0 : p.price), 0);
+                            if (totalAmount > 0) {
+                                await supabase.from('transactions').insert([{
+                                    date: getLocalDateString(new Date()),
+                                    type: 'in',
+                                    category: 'Kas Berjalan',
+                                    amount: totalAmount,
+                                    description: `Pelunasan Order: ${customer} (${selectedOrder.order_id_text})`
+                                }]);
+                            }
                         }
                     }
 
@@ -645,11 +744,13 @@
                     if (trxRes.data) setTransactions(trxRes.data);
                     if (ordRes.data) {
                         setOrders(ordRes.data);
-                        const refreshed = ordRes.data.find(o => o.id === selectedOrder.id);
+                        const refreshed = ordRes.data.find(o => o.id === targetOrderId);
                         if (refreshed) {
                             setSelectedOrder(refreshed);
                             setModalParts(refreshed.order_parts || []);
                             setOrderUnitInput(refreshed.unit || '');
+                            setEditOrderDate(refreshed.date || getLocalDateString(new Date()));
+                            setSplitOnDateChange(true);
                         }
                     }
 
@@ -668,7 +769,7 @@
                 setIsSaving(true);
                 const formData = new FormData(e.target);
                 const newOrder = {
-                    date: formData.get('date') || getLocalDateString(new Date()),
+                    date: editOrderDate || formData.get('date') || getLocalDateString(new Date()),
                     customer: formData.get('customer'),
                     phone: formData.get('phone') || '',
                     address: formData.get('address') || '',
@@ -720,6 +821,8 @@
                 setSelectedOrder(nextOrder);
                 setModalParts(nextOrder.order_parts || []);
                 setOrderUnitInput(nextOrder.unit || '');
+                setEditOrderDate(nextOrder.date || getLocalDateString(new Date()));
+                setSplitOnDateChange(true);
                 setShowUnitPickerList(false);
                 setSaveSuccessBadge(false);
             };
@@ -963,6 +1066,26 @@
                     setIsSaving(false);
                 }
             };
+
+            const handleTechUpdateOrder = async (orderId, newStatus, newNotes) => {
+                setIsSaving(true);
+                try {
+                    const { error } = await supabase
+                        .from('orders')
+                        .update({ status: newStatus, notes: newNotes })
+                        .eq('id', orderId);
+                    if (error) throw error;
+
+                    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus, notes: newNotes } : o));
+                    setTechExpandedOrderId(null);
+                    showToast(`Status tugas diperbarui ke "${newStatus}"!`);
+                } catch (err) {
+                    console.error(err);
+                    showToast(`Gagal update status: ${err?.message || 'Cek koneksi'}`, 'error');
+                } finally {
+                    setIsSaving(false);
+                }
+            };
             const getStatusBadgeClass = (status) => {
                 switch (status) {
                     case 'Proses': return 'bg-blue-100 text-blue-700 border-blue-200';
@@ -972,27 +1095,14 @@
                     case 'Jadwal Ulang': return 'bg-purple-100 text-purple-700 border-purple-200';
                     case 'Selesai (Belum Bayar)': return 'bg-rose-100 text-rose-700 border-rose-200';
                     case 'Komplain (Tindak Lanjut Garansi)': return 'bg-red-200 text-red-900 border-red-300';
+                    case 'Kunjungan Awal (Lanjut)': return 'bg-slate-200 text-slate-600 border-slate-300';
                     case 'Lunas': return 'bg-slate-200 text-slate-600 border-slate-300';
                     case 'Batal': return 'bg-slate-100 text-slate-400 border-slate-200 line-through';
                     default: return 'bg-slate-100 text-slate-700 border-slate-200';
                 }
             };
 
-            const getOrderTotal = (order) => {
-                return (order.order_parts || []).reduce((sum, p) => sum + (p.is_estimate ? 0 : Number(p.price || 0)), 0);
-            };
-
             const filteredOrders = useMemo(() => {
-                const today = new Date();
-                const todayStr = getLocalDateString(today);
-                const startOfWeek = new Date(today);
-                startOfWeek.setDate(today.getDate() - (today.getDay() === 0 ? 6 : today.getDay() - 1));
-                const endOfWeek = new Date(startOfWeek);
-                endOfWeek.setDate(startOfWeek.getDate() + 6);
-                const startWeekStr = getLocalDateString(startOfWeek);
-                const endWeekStr = getLocalDateString(endOfWeek);
-                const monthPrefix = todayStr.substring(0, 7);
-
                 return orders.filter(o => {
                     if (jadwalFilterTech && o.technician_name !== jadwalFilterTech) return false;
                     if (jadwalFilterStatus && o.status !== jadwalFilterStatus) return false;
@@ -1002,17 +1112,35 @@
                         const haystack = `${o.customer || ''} ${o.unit || ''} ${o.address || ''} ${o.issue || ''} ${o.order_id_text || ''} ${o.technician_name || ''}`.toLowerCase();
                         if (!haystack.includes(q)) return false;
                     }
-                    if (jadwalViewLayout === 'list' && jadwalViewMode !== 'semua' && !isSpanningStatus(o.status)) {
-                        if (jadwalViewMode === 'hari_ini' && o.date !== todayStr) return false;
-                        if (jadwalViewMode === 'minggu_ini' && (o.date < startWeekStr || o.date > endWeekStr)) return false;
-                        if (jadwalViewMode === 'bulan_ini' && !(o.date || '').startsWith(monthPrefix)) return false;
-                    }
                     return true;
                 }).sort((a, b) => {
                     if (a.date !== b.date) return (b.date || '').localeCompare(a.date || '');
                     return extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate);
                 });
-            }, [orders, jadwalFilterTech, jadwalFilterStatus, jadwalFilterVendor, jadwalSearch, jadwalViewLayout, jadwalViewMode]);
+            }, [orders, jadwalFilterTech, jadwalFilterStatus, jadwalFilterVendor, jadwalSearch]);
+
+            const splitListOrders = useMemo(() => {
+                const todayStr = getLocalDateString(new Date());
+                const upcoming = filteredOrders
+                    .filter(o => isOrderActive(o.status) && !isOnProgressStatus(o.status) && (o.date || '') >= todayStr)
+                    .sort((a, b) => {
+                        if (a.date !== b.date) return (a.date || '').localeCompare(b.date || '');
+                        return extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate);
+                    });
+
+                const overdueAndProgress = filteredOrders
+                    .filter(o => isOrderActive(o.status) && (isOnProgressStatus(o.status) || (o.date || '') < todayStr))
+                    .sort((a, b) => {
+                        if (a.date !== b.date) return (b.date || '').localeCompare(a.date || '');
+                        return extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate);
+                    });
+
+                const archived = filteredOrders
+                    .filter(o => isOrderArchived(o.status))
+                    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+                return { upcoming, overdueAndProgress, archived };
+            }, [filteredOrders]);
 
             const dashStats = useMemo(() => {
                 const today = new Date();
@@ -1214,6 +1342,109 @@
                 if (!selectedSparepartUnit) return null;
                 return unitSparepartCatalog.find(u => u.unitKey === selectedSparepartUnit) || null;
             }, [unitSparepartCatalog, selectedSparepartUnit]);
+
+            const relatedClientOrders = useMemo(() => {
+                if (!selectedOrder || selectedOrder.__isNew) return [];
+                const targetPhone = getCleanPhone(selectedOrder.phone);
+                const targetName = normalizeKey(selectedOrder.customer);
+                return orders
+                    .filter(o => {
+                        if (o.id === selectedOrder.id) return false;
+                        const pMatch = targetPhone && getCleanPhone(o.phone) === targetPhone;
+                        const nMatch = targetName && normalizeKey(o.customer) === targetName;
+                        return pMatch || nMatch;
+                    })
+                    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+            }, [orders, selectedOrder]);
+
+            const renderOrderCard = (o) => {
+                const archived = isOrderArchived(o.status);
+                const tc = getTechColorByName(o.technician_name);
+                const techObj = technicians.find(t => t.name === o.technician_name);
+                const waTechUrl = buildTechWaUrl(o, techObj);
+                const waClientChatUrl = buildClientChatWaUrl(o);
+                const waClientInvoiceUrl = buildClientInvoiceWaUrl(o);
+                const todayStr = getLocalDateString(new Date());
+                const isOverdue = isOrderActive(o.status) && (o.date || '') < todayStr;
+
+                return (
+                    <div
+                        key={o.id}
+                        className={`rounded-2xl p-4 border-l-4 border shadow-sm transition ${
+                            archived
+                                ? 'bg-slate-100 border-slate-200 border-l-slate-300 opacity-85'
+                                : `bg-white border-slate-200 ${tc.border}`
+                        }`}
+                    >
+                        <div className="flex flex-wrap justify-between items-start gap-2">
+                            <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                    <h4 className={`font-extrabold text-sm sm:text-base ${archived ? 'text-slate-500' : 'text-slate-900'} ${o.status === 'Batal' ? 'line-through' : ''}`}>
+                                        {o.customer}
+                                    </h4>
+                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getStatusBadgeClass(o.status)}`}>
+                                        {o.status}
+                                    </span>
+                                    {isOverdue && (
+                                        <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-rose-600 text-white uppercase">
+                                            Terlewat
+                                        </span>
+                                    )}
+                                </div>
+                                <p className="text-xs text-slate-500 mt-1">
+                                    <i className="far fa-calendar mr-1"></i>{o.date || '-'}
+                                    {o.time_estimate && <span className="ml-2"><i className="far fa-clock mr-1"></i>{o.time_estimate}</span>}
+                                    <span className="ml-2 font-semibold">• {o.technician_name || 'Belum Ditugaskan'}</span>
+                                </p>
+                                <p className="text-xs text-slate-600 mt-1">
+                                    <span className="font-semibold">Unit:</span> {o.unit || '-'} | <span className="font-semibold">Kendala:</span> {o.issue || '-'}
+                                </p>
+                                {o.address && <p className="text-xs text-slate-500 mt-0.5 line-clamp-2">{o.address}</p>}
+                                {o.notes && (
+                                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1 mt-1.5 whitespace-pre-line">
+                                        <i className="fas fa-sticky-note mr-1"></i>{o.notes}
+                                    </p>
+                                )}
+                            </div>
+                            <div className="text-right shrink-0">
+                                <p className={`font-black text-sm ${archived ? 'text-slate-500' : 'text-slate-900'}`}>{formatRupiah(getOrderTotal(o))}</p>
+                                <p className="text-[10px] text-slate-400">{o.order_id_text}</p>
+                            </div>
+                        </div>
+
+                        <div className="mt-3 pt-3 border-t border-slate-200/70 flex flex-wrap gap-1.5">
+                            {isAdmin && (
+                                <button type="button" onClick={() => openEditOrder(o)} className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold">
+                                    <i className="fas fa-edit mr-1"></i>Edit
+                                </button>
+                            )}
+                            {waClientChatUrl && (
+                                <a href={waClientChatUrl} target="_blank" rel="noreferrer" className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[11px] font-bold">
+                                    <i className="fab fa-whatsapp mr-1"></i>Chat Klien
+                                </a>
+                            )}
+                            {waClientInvoiceUrl && (
+                                <a href={waClientInvoiceUrl} target="_blank" rel="noreferrer" className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold">
+                                    <i className="fab fa-whatsapp mr-1"></i>{o.status === 'Penawaran' ? 'Kirim Penawaran' : 'Kirim Invoice'}
+                                </a>
+                            )}
+                            <button type="button" onClick={() => copyText(generateInvoiceLink(o.id), o.status === 'Penawaran' ? 'Link Penawaran disalin!' : 'Link Invoice disalin!')} className="px-2.5 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-[11px] font-bold">
+                                <i className="fas fa-link mr-1"></i>Copy Link
+                            </button>
+                            {waTechUrl && (
+                                <a href={waTechUrl} target="_blank" rel="noreferrer" className="px-2.5 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[11px] font-bold">
+                                    <i className="fas fa-paper-plane mr-1"></i>Teknisi
+                                </a>
+                            )}
+                            {isAdmin && (
+                                <button type="button" onClick={() => handleDeleteOrder(o.id)} className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 text-[11px] font-bold ml-auto">
+                                    <i className="fas fa-trash"></i>
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                );
+            };
 
             const renderSparepartDirectory = (canAdminEdit) => {
                 if (activeUnitGroup) {
@@ -1813,17 +2044,24 @@
             }
 
             if (role === 'teknisi') {
-                const myOrders = orders
-                    .filter(o => o.technician_name === currentUser?.name)
-                    .sort((a, b) => {
-                        const aArch = isOrderArchived(a.status) ? 1 : 0;
-                        const bArch = isOrderArchived(b.status) ? 1 : 0;
-                        if (aArch !== bArch) return aArch - bArch;
-                        return (b.date || '').localeCompare(a.date || '');
-                    });
+                const allMyOrders = orders.filter(o => o.technician_name === currentUser?.name);
+                const myActiveOrders = allMyOrders
+                    .filter(o => isOrderActive(o.status))
+                    .sort((a, b) => (a.date || '').localeCompare(b.date || '') || extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate));
+                const myArchivedOrders = allMyOrders
+                    .filter(o => isOrderArchived(o.status))
+                    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+                const displayedTechOrders = techListFilter === 'aktif' ? myActiveOrders : myArchivedOrders;
 
                 return (
                     <div className="min-h-screen bg-slate-50 pb-20">
+                        {toast.show && (
+                            <div className={`fixed bottom-5 right-5 z-[100] px-4 py-3 rounded-xl shadow-lg text-xs sm:text-sm font-bold text-white flex items-center gap-2 fade-in max-w-[90vw] ${toast.type === 'error' ? 'bg-red-600' : 'bg-emerald-600'}`}>
+                                <i className={`fas ${toast.type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'} shrink-0`}></i>
+                                <span>{toast.message}</span>
+                            </div>
+                        )}
+
                         <header className="bg-red-700 text-white px-4 py-4 shadow-md sticky top-0 z-30">
                             <div className="max-w-3xl mx-auto flex justify-between items-center">
                                 <div>
@@ -1837,9 +2075,9 @@
                         </header>
 
                         <div className="max-w-3xl mx-auto px-4 pt-4">
-                            <div className="grid grid-cols-2 gap-2 bg-white p-1.5 rounded-xl border border-slate-200 shadow-sm mb-5">
+                            <div className="grid grid-cols-2 gap-2 bg-white p-1.5 rounded-xl border border-slate-200 shadow-sm mb-4">
                                 <button onClick={() => setTechActiveTab('tugas')} className={`py-2.5 text-xs sm:text-sm font-bold rounded-lg transition ${techActiveTab === 'tugas' ? 'bg-red-600 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}>
-                                    <i className="fas fa-clipboard-list mr-1.5"></i>Jadwal Tugas ({myOrders.filter(o => isOrderActive(o.status)).length})
+                                    <i className="fas fa-clipboard-list mr-1.5"></i>Jadwal Tugas ({myActiveOrders.length})
                                 </button>
                                 <button onClick={() => { setTechActiveTab('sparepart'); setSelectedSparepartUnit(null); }} className={`py-2.5 text-xs sm:text-sm font-bold rounded-lg transition ${techActiveTab === 'sparepart' ? 'bg-red-600 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}>
                                     <i className="fas fa-tools mr-1.5"></i>Harga Sparepart
@@ -1848,41 +2086,137 @@
 
                             {techActiveTab === 'tugas' ? (
                                 <div className="space-y-3">
-                                    {myOrders.length === 0 ? (
+                                    <div className="flex gap-2 bg-slate-200/70 p-1 rounded-xl">
+                                        <button
+                                            type="button"
+                                            onClick={() => setTechListFilter('aktif')}
+                                            className={`flex-1 py-2 rounded-lg text-xs font-bold transition ${techListFilter === 'aktif' ? 'bg-white text-red-700 shadow-sm' : 'text-slate-600'}`}
+                                        >
+                                            Tugas Aktif ({myActiveOrders.length})
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setTechListFilter('selesai')}
+                                            className={`flex-1 py-2 rounded-lg text-xs font-bold transition ${techListFilter === 'selesai' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-600'}`}
+                                        >
+                                            Riwayat Selesai ({myArchivedOrders.length})
+                                        </button>
+                                    </div>
+
+                                    {displayedTechOrders.length === 0 ? (
                                         <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-400 text-sm">
-                                            Belum ada jadwal tugas untuk Anda.
+                                            {techListFilter === 'aktif' ? 'Tidak ada tugas aktif saat ini.' : 'Belum ada riwayat tugas selesai.'}
                                         </div>
-                                    ) : myOrders.map(o => {
+                                    ) : displayedTechOrders.map(o => {
                                         const archived = isOrderArchived(o.status);
+                                        const isExpanded = techExpandedOrderId === o.id;
                                         return (
-                                            <div key={o.id} className={`rounded-2xl p-4 border shadow-sm transition ${archived ? 'bg-slate-100 border-slate-200 opacity-75' : 'bg-white border-slate-200'}`}>
+                                            <div key={o.id} className={`rounded-2xl p-4 border shadow-sm transition ${archived ? 'bg-slate-100 border-slate-200 opacity-85' : 'bg-white border-slate-200'}`}>
                                                 <div className="flex justify-between items-start gap-2 mb-2">
                                                     <div>
-                                                        <p className={`font-bold text-base ${archived ? 'text-slate-500' : 'text-slate-900'}`}>{o.customer}</p>
+                                                        <p className={`font-extrabold text-base ${archived ? 'text-slate-500' : 'text-slate-900'}`}>{o.customer}</p>
                                                         <p className="text-xs text-slate-500 font-medium">{o.date} {o.time_estimate ? `• ⏰ ${o.time_estimate}` : ''}</p>
                                                     </div>
-                                                    <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${getStatusBadgeClass(o.status)}`}>{o.status}</span>
+                                                    <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${getStatusBadgeClass(o.status)}`}>{o.status}</span>
                                                 </div>
                                                 <div className="text-xs text-slate-600 space-y-1 mb-3">
                                                     <p><span className="font-semibold">Unit:</span> {o.unit || '-'}</p>
                                                     <p><span className="font-semibold">Kendala:</span> {o.issue || '-'}</p>
                                                     <p><span className="font-semibold">Alamat:</span> {o.address || '-'}</p>
+                                                    {o.notes && (
+                                                        <p className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg p-2 mt-1.5 whitespace-pre-line">
+                                                            <span className="font-bold">Catatan:</span> {o.notes}
+                                                        </p>
+                                                    )}
                                                 </div>
+
                                                 <div className="flex flex-wrap gap-2">
+                                                    {!archived && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                if (isExpanded) {
+                                                                    setTechExpandedOrderId(null);
+                                                                } else {
+                                                                    setTechExpandedOrderId(o.id);
+                                                                    setTechFormStatus(o.status || 'Proses');
+                                                                    setTechFormNotes(o.notes || '');
+                                                                }
+                                                            }}
+                                                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${isExpanded ? 'bg-slate-900 text-white' : 'bg-red-600 hover:bg-red-700 text-white shadow-sm'}`}
+                                                        >
+                                                            <i className={`fas ${isExpanded ? 'fa-chevron-up' : 'fa-tasks'} mr-1`}></i>
+                                                            {isExpanded ? 'Tutup Form Status' : 'Update Status / Laporan'}
+                                                        </button>
+                                                    )}
                                                     {o.maps_link && (
                                                         <a href={o.maps_link} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-lg bg-blue-50 text-blue-700 text-xs font-bold border border-blue-200">
-                                                            <i className="fas fa-map-marker-alt mr-1"></i>Buka Maps
+                                                            <i className="fas fa-map-marker-alt mr-1"></i>Maps
                                                         </a>
                                                     )}
                                                     {o.phone && (
                                                         <a href={`https://wa.me/${getCleanPhone(o.phone)}`} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200">
-                                                            <i className="fab fa-whatsapp mr-1"></i>Hubungi Klien
+                                                            <i className="fab fa-whatsapp mr-1"></i>WA Klien
                                                         </a>
                                                     )}
                                                     <a href={generateInvoiceLink(o.id)} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-lg bg-red-50 text-red-700 text-xs font-bold border border-red-200">
-                                                        <i className="fas fa-file-invoice mr-1"></i>{o.status === 'Penawaran' ? 'Lihat Penawaran' : 'Lihat Invoice'}
+                                                        <i className="fas fa-file-invoice mr-1"></i>{o.status === 'Penawaran' ? 'Penawaran' : 'Invoice'}
                                                     </a>
                                                 </div>
+
+                                                {isExpanded && !archived && (
+                                                    <div className="mt-3 pt-3 border-t border-slate-200 space-y-3 fade-in">
+                                                        <div>
+                                                            <p className="text-[11px] font-bold uppercase text-slate-500 mb-1.5">Pilih Status Pengerjaan Lapangan:</p>
+                                                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                                                                {TECH_FIELD_STATUSES.map(st => (
+                                                                    <button
+                                                                        key={st.value}
+                                                                        type="button"
+                                                                        onClick={() => setTechFormStatus(st.value)}
+                                                                        className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold text-left transition ${
+                                                                            techFormStatus === st.value
+                                                                                ? 'bg-red-600 text-white border-red-600 shadow-sm'
+                                                                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-red-300'
+                                                                        }`}
+                                                                    >
+                                                                        {st.label}
+                                                                    </button>
+                                                                ))}
+                                                            </div>
+                                                        </div>
+                                                        <div>
+                                                            <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                                                                Catatan / Laporan Lapangan (Opsional)
+                                                            </label>
+                                                            <textarea
+                                                                rows="2"
+                                                                value={techFormNotes}
+                                                                onChange={(e) => setTechFormNotes(e.target.value)}
+                                                                autoComplete="off"
+                                                                placeholder="Cth: V-Belt putus ukuran 190J, perlu pesan part dulu / sudah normal..."
+                                                                className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-red-500 text-xs outline-none bg-white"
+                                                            ></textarea>
+                                                        </div>
+                                                        <div className="flex justify-end gap-2">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setTechExpandedOrderId(null)}
+                                                                className="px-3.5 py-2 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold"
+                                                            >
+                                                                Batal
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                disabled={isSaving}
+                                                                onClick={() => handleTechUpdateOrder(o.id, techFormStatus, techFormNotes)}
+                                                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow"
+                                                            >
+                                                                <i className="fas fa-check mr-1"></i>{isSaving ? 'Menyimpan...' : 'Simpan Laporan'}
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                )}
                                             </div>
                                         );
                                     })}
@@ -1940,7 +2274,7 @@
                                     );
                                 })}
                                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-400 ml-auto">
-                                    <span className="w-2.5 h-2.5 rounded-full bg-slate-300"></span>Lunas / Batal
+                                    <span className="w-2.5 h-2.5 rounded-full bg-slate-300"></span>Lunas / Batal / Kunjungan Awal
                                 </span>
                             </div>
                         )}
@@ -1952,23 +2286,19 @@
                                     const dayName = dayObj.date.toLocaleDateString('id-ID', { weekday: 'short' }).toUpperCase();
                                     const monthName = dayObj.date.toLocaleDateString('id-ID', { month: 'long' });
 
-                                    const spanningItems = filteredOrders.filter(o =>
-                                        isSpanningStatus(o.status) && o.date && o.date <= dayObj.dateStr
-                                    ).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
-
-                                    const dailyItems = filteredOrders.filter(o =>
-                                        !isSpanningStatus(o.status) && o.date === dayObj.dateStr
-                                    ).sort((a, b) => {
-                                        const aArch = isOrderArchived(a.status) ? 1 : 0;
-                                        const bArch = isOrderArchived(b.status) ? 1 : 0;
-                                        if (aArch !== bArch) return aArch - bArch;
-                                        return extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate);
-                                    });
+                                    const dailyItems = filteredOrders
+                                        .filter(o => o.date === dayObj.dateStr)
+                                        .sort((a, b) => {
+                                            const aArch = isOrderArchived(a.status) ? 1 : 0;
+                                            const bArch = isOrderArchived(b.status) ? 1 : 0;
+                                            if (aArch !== bArch) return aArch - bArch;
+                                            return extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate);
+                                        });
 
                                     return (
                                         <div
                                             key={idx}
-                                            className={`border-r border-b border-slate-200 flex flex-col ${calendarViewMode === 'week' ? 'min-h-[340px]' : 'min-h-[145px]'} ${!dayObj.isCurrentMonth ? 'bg-slate-50/60' : 'bg-white'} ${isToday ? 'ring-2 ring-inset ring-red-500 bg-red-50/10' : ''}`}
+                                            className={`border-r border-b border-slate-200 flex flex-col ${calendarViewMode === 'week' ? 'min-h-[320px]' : 'min-h-[140px]'} ${!dayObj.isCurrentMonth ? 'bg-slate-50/60' : 'bg-white'} ${isToday ? 'ring-2 ring-inset ring-red-500 bg-red-50/10' : ''}`}
                                         >
                                             <div className={`px-2 py-2 text-center border-b border-slate-100 ${isToday ? 'bg-red-50/60' : ''}`}>
                                                 <p className={`text-[10px] font-bold ${isToday ? 'text-red-600' : 'text-slate-400'}`}>{dayName}</p>
@@ -1979,30 +2309,6 @@
                                             </div>
 
                                             <div className="p-1.5 flex-1 flex flex-col">
-                                                {spanningItems.length > 0 && (
-                                                    <div className="space-y-1 pb-2 mb-2 border-b border-dashed border-slate-300">
-                                                        {spanningItems.map(o => {
-                                                            const tc = getTechColorByName(o.technician_name);
-                                                            const shortLoc = getShortLocation(o.address);
-                                                            const isStartDay = o.date === dayObj.dateStr;
-                                                            return (
-                                                                <div
-                                                                    key={`span-${o.id}`}
-                                                                    onClick={() => isPublicSchedule ? setQuickViewOrder(o) : isAdmin ? openEditOrder(o) : setQuickViewOrder(o)}
-                                                                    className={`cursor-pointer rounded-md px-2 py-1 text-[11px] border border-dashed transition hover:brightness-95 ${tc.bg} ${tc.ring} ${tc.text}`}
-                                                                    title={`${o.customer} (${o.status}) - ${o.technician_name}`}
-                                                                >
-                                                                    <p className="font-bold truncate">
-                                                                        {!isStartDay && <span className="opacity-60 mr-1">↪</span>}
-                                                                        {o.customer}{shortLoc ? ` • ${shortLoc}` : ''}
-                                                                    </p>
-                                                                    <p className="text-[9px] opacity-80 truncate">{o.status}</p>
-                                                                </div>
-                                                            );
-                                                        })}
-                                                    </div>
-                                                )}
-
                                                 <div className="space-y-1.5 flex-1">
                                                     {dailyItems.map(o => {
                                                         const archived = isOrderArchived(o.status);
@@ -2026,8 +2332,8 @@
                                                                         <i className="far fa-clock mr-1"></i>{o.time_estimate}
                                                                     </p>
                                                                 )}
-                                                                {archived && (
-                                                                    <span className="inline-block mt-0.5 text-[9px] font-bold uppercase px-1.5 py-0.2 bg-slate-200 text-slate-500 rounded">
+                                                                {(archived || o.status !== 'Proses') && (
+                                                                    <span className={`inline-block mt-0.5 text-[9px] font-bold uppercase px-1.5 py-0.2 rounded truncate max-w-full ${archived ? 'bg-slate-200 text-slate-500' : 'bg-white/75'}`}>
                                                                         {o.status}
                                                                     </span>
                                                                 )}
@@ -2056,6 +2362,9 @@
 
             const renameTargetUnits = unitSparepartCatalog.filter(u => renameTargetKeys.includes(u.unitKey));
             const renameAffectedOrderCount = orders.filter(o => renameTargetKeys.includes(getUnitKey(o.unit))).length;
+            const isEditingExistingOrder = Boolean(selectedOrder && !selectedOrder.__isNew);
+            const hasOrderDateChanged = Boolean(isEditingExistingOrder && selectedOrder.date && editOrderDate && editOrderDate !== selectedOrder.date);
+            const autoShowArchived = showArchivedList || ['Lunas', 'Batal', 'Kunjungan Awal (Lanjut)'].includes(jadwalFilterStatus);
 
             return (
                 <div className="min-h-screen bg-slate-50 flex flex-col md:flex-row">
@@ -2204,7 +2513,9 @@
                                         <div className="flex flex-wrap justify-between items-center gap-3">
                                             <div>
                                                 <h2 className="text-2xl font-extrabold text-slate-900">Jadwal & Orderan</h2>
-                                                <p className="text-xs text-slate-500">Semua jadwal aktif & riwayat selesai tampil menyatu (Lunas/Batal berwarna abu-abu).</p>
+                                                <p className="text-xs text-slate-500">
+                                                    Kalender bersih per tanggal kunjungan. Buka tab <strong>List</strong> untuk pantau 2 kolom (Terbaru vs Terlewat & On Progress).
+                                                </p>
                                             </div>
                                             {isAdmin && (
                                                 <div className="flex flex-wrap gap-2">
@@ -2236,7 +2547,7 @@
                                                         <i className="fas fa-calendar-alt mr-1"></i>Kalender
                                                     </button>
                                                     <button onClick={() => setJadwalViewLayout('list')} className={`px-3 py-1.5 rounded-lg text-xs font-bold ${jadwalViewLayout === 'list' ? 'bg-white text-red-700 shadow-sm' : 'text-slate-600'}`}>
-                                                        <i className="fas fa-list mr-1"></i>List
+                                                        <i className="fas fa-columns mr-1"></i>List ({splitListOrders.upcoming.length + splitListOrders.overdueAndProgress.length})
                                                     </button>
                                                 </div>
                                             </div>
@@ -2255,6 +2566,7 @@
                                                     <option value="Jadwal Ulang">Jadwal Ulang</option>
                                                     <option value="Selesai (Belum Bayar)">Selesai (Belum Bayar)</option>
                                                     <option value="Komplain (Tindak Lanjut Garansi)">Komplain (Tindak Lanjut Garansi)</option>
+                                                    <option value="Kunjungan Awal (Lanjut)">Kunjungan Awal (Lanjut)</option>
                                                     <option value="Lunas">Lunas</option>
                                                     <option value="Batal">Batal</option>
                                                 </select>
@@ -2268,62 +2580,75 @@
                                 )}
 
                                 {jadwalViewLayout === 'calendar' || isPublicSchedule ? renderCalendarView() : (
-                                    <div className="space-y-3">
-                                        {filteredOrders.length === 0 ? (
-                                            <div className="bg-white rounded-2xl p-10 text-center border border-slate-200 text-slate-400 text-sm">
-                                                Tidak ada jadwal yang sesuai filter.
-                                            </div>
-                                        ) : filteredOrders.map(o => {
-                                            const archived = isOrderArchived(o.status);
-                                            const tc = getTechColorByName(o.technician_name);
-                                            const techObj = technicians.find(t => t.name === o.technician_name);
-                                            const waTechUrl = buildTechWaUrl(o, techObj);
-                                            return (
-                                                <div key={o.id} className={`rounded-2xl p-4 border-l-4 border shadow-sm transition ${archived ? 'bg-slate-100 border-slate-200 border-l-slate-300 opacity-80' : `bg-white border-slate-200 ${tc.border}`}`}>
-                                                    <div className="flex flex-wrap justify-between items-start gap-2">
-                                                        <div>
-                                                            <div className="flex items-center gap-2 flex-wrap">
-                                                                <h4 className={`font-extrabold text-base ${archived ? 'text-slate-500' : 'text-slate-900'} ${o.status === 'Batal' ? 'line-through' : ''}`}>
-                                                                    {o.customer}
-                                                                </h4>
-                                                                <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${getStatusBadgeClass(o.status)}`}>{o.status}</span>
-                                                            </div>
-                                                            <p className="text-xs text-slate-500 mt-1">
-                                                                <i className="far fa-calendar mr-1"></i>{o.date}
-                                                                {o.time_estimate && <span className="ml-2"><i className="far fa-clock mr-1"></i>{o.time_estimate}</span>}
-                                                                <span className="ml-2 font-semibold">• Teknisi: {o.technician_name || '-'}</span>
-                                                            </p>
-                                                            <p className="text-xs text-slate-600 mt-1"><span className="font-semibold">Unit:</span> {o.unit || '-'} | <span className="font-semibold">Kendala:</span> {o.issue || '-'}</p>
-                                                            {o.address && <p className="text-xs text-slate-500 mt-0.5">{o.address}</p>}
-                                                        </div>
-                                                        <div className="text-right">
-                                                            <p className={`font-black text-sm ${archived ? 'text-slate-500' : 'text-slate-900'}`}>{formatRupiah(getOrderTotal(o))}</p>
-                                                            <p className="text-[10px] text-slate-400">{o.order_id_text}</p>
-                                                        </div>
+                                    <div className="space-y-5">
+                                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
+                                            <div className="space-y-3">
+                                                <div className="bg-blue-700 text-white px-4 py-3 rounded-2xl flex justify-between items-center shadow-sm">
+                                                    <div>
+                                                        <h3 className="font-extrabold text-sm flex items-center gap-2">
+                                                            <i className="fas fa-calendar-check"></i> Jadwal Terbaru (Belum Terlewat)
+                                                        </h3>
+                                                        <p className="text-[11px] text-blue-100">Hari ini & kunjungan yang akan datang</p>
                                                     </div>
-                                                    <div className="mt-3 pt-3 border-t border-slate-200/70 flex flex-wrap gap-2">
-                                                        {isAdmin && (
-                                                            <button onClick={() => openEditOrder(o)} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold">
-                                                                <i className="fas fa-edit mr-1"></i>Edit / Detail
-                                                            </button>
-                                                        )}
-                                                        <button onClick={() => copyText(generateInvoiceLink(o.id), o.status === 'Penawaran' ? 'Link Penawaran disalin!' : 'Link Invoice disalin!')} className="px-3 py-1.5 rounded-lg bg-red-50 text-red-700 border border-red-200 text-xs font-bold">
-                                                            <i className="fas fa-link mr-1"></i>{o.status === 'Penawaran' ? 'Copy Penawaran' : 'Copy Invoice'}
-                                                        </button>
-                                                        {waTechUrl && (
-                                                            <a href={waTechUrl} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
-                                                                <i className="fab fa-whatsapp mr-1"></i>Kirim ke Teknisi
-                                                            </a>
-                                                        )}
-                                                        {isAdmin && (
-                                                            <button onClick={() => handleDeleteOrder(o.id)} className="px-3 py-1.5 rounded-lg bg-white text-rose-600 border border-rose-200 text-xs font-bold ml-auto">
-                                                                <i className="fas fa-trash"></i>
-                                                            </button>
-                                                        )}
-                                                    </div>
+                                                    <span className="px-2.5 py-1 rounded-xl bg-white/20 text-xs font-black">
+                                                        {splitListOrders.upcoming.length}
+                                                    </span>
                                                 </div>
-                                            );
-                                        })}
+                                                {splitListOrders.upcoming.length === 0 ? (
+                                                    <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-400 text-xs">
+                                                        Tidak ada jadwal baru yang akan datang.
+                                                    </div>
+                                                ) : (
+                                                    <div className="space-y-3">
+                                                        {splitListOrders.upcoming.map(o => renderOrderCard(o))}
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            <div className="space-y-3">
+                                                <div className="bg-amber-600 text-white px-4 py-3 rounded-2xl flex justify-between items-center shadow-sm">
+                                                    <div>
+                                                        <h3 className="font-extrabold text-sm flex items-center gap-2">
+                                                            <i className="fas fa-clock"></i> Jadwal Terlewat & On Progress
+                                                        </h3>
+                                                        <p className="text-[11px] text-amber-100">Belum selesai, pending part, lanjutan, penawaran, atau lewat jadwal</p>
+                                                    </div>
+                                                    <span className="px-2.5 py-1 rounded-xl bg-white/20 text-xs font-black">
+                                                        {splitListOrders.overdueAndProgress.length}
+                                                    </span>
+                                                </div>
+                                                {splitListOrders.overdueAndProgress.length === 0 ? (
+                                                    <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-400 text-xs">
+                                                        Semua jadwal terlewat & on progress sudah bersih!
+                                                    </div>
+                                                ) : (
+                                                    <div className="space-y-3">
+                                                        {splitListOrders.overdueAndProgress.map(o => renderOrderCard(o))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        {splitListOrders.archived.length > 0 && (
+                                            <div className="pt-2 border-t border-slate-200 space-y-3">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setShowArchivedList(!showArchivedList)}
+                                                    className="w-full py-2.5 px-4 rounded-xl bg-slate-200/80 hover:bg-slate-200 text-slate-700 text-xs font-bold flex justify-between items-center transition"
+                                                >
+                                                    <span>
+                                                        <i className="fas fa-archive mr-1.5"></i>
+                                                        Riwayat Selesai / Lunas / Batal / Kunjungan Awal ({splitListOrders.archived.length})
+                                                    </span>
+                                                    <i className={`fas ${autoShowArchived ? 'fa-chevron-up' : 'fa-chevron-down'}`}></i>
+                                                </button>
+                                                {autoShowArchived && (
+                                                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 fade-in">
+                                                        {splitListOrders.archived.map(o => renderOrderCard(o))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
                                     </div>
                                 )}
                             </div>
@@ -2549,11 +2874,11 @@
                                 <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center gap-2 shrink-0">
                                     <div>
                                         <h3 className="font-extrabold text-sm sm:text-base">
-                                            {selectedOrder && !selectedOrder.__isNew ? `Edit Order (${selectedOrder.order_id_text || ''})` : 'Tambah Jadwal Baru'}
+                                            {isEditingExistingOrder ? `Edit Order (${selectedOrder.order_id_text || ''})` : 'Tambah Jadwal Baru'}
                                         </h3>
                                     </div>
                                     <div className="flex items-center gap-1.5">
-                                        {selectedOrder && !selectedOrder.__isNew && navigableOrders.length > 1 && (
+                                        {isEditingExistingOrder && navigableOrders.length > 1 && (
                                             <>
                                                 <button type="button" onClick={() => handleNavigateOrder(-1)} title="Jadwal Sebelumnya" className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 flex items-center justify-center text-xs">
                                                     <i className="fas fa-chevron-left"></i>
@@ -2570,8 +2895,8 @@
                                 </div>
 
                                 <form
-                                    key={selectedOrder && !selectedOrder.__isNew ? selectedOrder.id : 'new-order-form'}
-                                    onSubmit={selectedOrder && !selectedOrder.__isNew ? handleSaveUpdateOrder : handleCreateOrder}
+                                    key={isEditingExistingOrder ? selectedOrder.id : 'new-order-form'}
+                                    onSubmit={isEditingExistingOrder ? handleSaveUpdateOrder : handleCreateOrder}
                                     autoComplete="off"
                                     className="p-5 overflow-y-auto space-y-4 text-xs sm:text-sm"
                                 >
@@ -2586,6 +2911,7 @@
                                                 <option value="Jadwal Ulang">Jadwal Ulang</option>
                                                 <option value="Selesai (Belum Bayar)">Selesai (Belum Bayar)</option>
                                                 <option value="Komplain (Tindak Lanjut Garansi)">Komplain (Tindak Lanjut Garansi)</option>
+                                                <option value="Kunjungan Awal (Lanjut)">Kunjungan Awal (Lanjut)</option>
                                                 <option value="Lunas">Lunas</option>
                                                 <option value="Batal">Batal</option>
                                             </select>
@@ -2599,12 +2925,41 @@
                                         </div>
                                         <div>
                                             <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Tanggal Kunjungan</label>
-                                            <input type="date" name="date" required defaultValue={selectedOrder?.date || getLocalDateString(new Date())} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
+                                            <input
+                                                type="date"
+                                                name="date"
+                                                required
+                                                value={editOrderDate}
+                                                onChange={(e) => setEditOrderDate(e.target.value)}
+                                                className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"
+                                            />
                                         </div>
                                         <div>
                                             <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Estimasi Jam</label>
                                             <input type="text" name="time_estimate" autoComplete="off" defaultValue={selectedOrder?.time_estimate || ''} placeholder="Contoh: 10:00 - 12:00" className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
                                         </div>
+
+                                        {hasOrderDateChanged && (
+                                            <div className="sm:col-span-2 bg-amber-50 border border-amber-300 rounded-xl p-3 space-y-1.5 fade-in">
+                                                <label className="flex items-start gap-2.5 cursor-pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={splitOnDateChange}
+                                                        onChange={(e) => setSplitOnDateChange(e.target.checked)}
+                                                        className="mt-0.5 w-4 h-4 accent-red-600 shrink-0"
+                                                    />
+                                                    <div className="text-xs text-amber-950">
+                                                        <p className="font-extrabold">
+                                                            Simpan tanggal awal ({selectedOrder.date}) jadi abu-abu & buat Invoice baru untuk {editOrderDate}
+                                                        </p>
+                                                        <p className="text-[11px] text-amber-800 mt-0.5">
+                                                            Jika dicentang: jadwal awal tetap tampil abu-abu di tanggal {selectedOrder.date} dengan link Invoice lamanya, dan tanggal {editOrderDate} dibuatkan jadwal + link Invoice baru tersendiri. (Hapus centang jika hanya salah ketik tanggal).
+                                                        </p>
+                                                    </div>
+                                                </label>
+                                            </div>
+                                        )}
+
                                         <div>
                                             <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Klien / PIC</label>
                                             <input type="text" name="customer" required autoComplete="off" defaultValue={selectedOrder?.customer || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
@@ -2686,11 +3041,11 @@
                                         <input type="text" name="maps_link" autoComplete="off" defaultValue={selectedOrder?.maps_link || ''} placeholder="https://maps.app.goo.gl/..." className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
                                     </div>
                                     <div>
-                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Catatan Internal</label>
+                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Catatan Internal / Laporan Teknisi</label>
                                         <textarea name="notes" rows="2" autoComplete="off" defaultValue={selectedOrder?.notes || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"></textarea>
                                     </div>
 
-                                    {selectedOrder && !selectedOrder.__isNew && (
+                                    {isEditingExistingOrder && (
                                         <div className="border-t border-slate-200 pt-4 space-y-2">
                                             <div className="flex justify-between items-center">
                                                 <label className="text-xs font-extrabold uppercase text-slate-700">Rincian Jasa & Sparepart (Invoice / Penawaran)</label>
@@ -2736,14 +3091,55 @@
                                         </div>
                                     )}
 
+                                    {isEditingExistingOrder && relatedClientOrders.length > 0 && (
+                                        <div className="border-t border-slate-200 pt-4 space-y-2">
+                                            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                                                <i className="fas fa-history mr-1"></i>Riwayat Kunjungan & Invoice Lainnya (Klien Ini)
+                                            </p>
+                                            <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                                                {relatedClientOrders.map(ro => (
+                                                    <div key={ro.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap justify-between items-center gap-2 text-xs">
+                                                        <div>
+                                                            <p className="font-bold text-slate-800">
+                                                                {ro.date} • {ro.order_id_text || '-'} <span className={`ml-1 px-1.5 py-0.5 rounded text-[9px] border ${getStatusBadgeClass(ro.status)}`}>{ro.status}</span>
+                                                            </p>
+                                                            <p className="text-[11px] text-slate-500">{ro.unit || '-'} • {formatRupiah(getOrderTotal(ro))}</p>
+                                                        </div>
+                                                        <div className="flex items-center gap-1.5">
+                                                            <a href={generateInvoiceLink(ro.id)} target="_blank" rel="noreferrer" className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-red-300 text-[11px] font-bold text-slate-700">
+                                                                Invoice
+                                                            </a>
+                                                            <button type="button" onClick={() => copyText(generateInvoiceLink(ro.id), `Link Invoice ${ro.date} disalin!`)} className="px-2 py-1 rounded-lg bg-red-50 text-red-700 text-[11px] font-bold">
+                                                                Copy
+                                                            </button>
+                                                            <button type="button" onClick={() => openEditOrder(ro)} className="px-2 py-1 rounded-lg bg-slate-800 text-white text-[11px] font-bold">
+                                                                Buka
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
                                     <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
-                                        <div className="flex flex-wrap gap-2">
-                                            {selectedOrder && !selectedOrder.__isNew && (
+                                        <div className="flex flex-wrap gap-1.5">
+                                            {isEditingExistingOrder && (
                                                 <>
-                                                    <button type="button" onClick={() => copyText(generateInvoiceLink(selectedOrder.id), 'Link dokumen disalin!')} className="px-3 py-2 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold">
+                                                    {buildClientChatWaUrl(selectedOrder) && (
+                                                        <a href={buildClientChatWaUrl(selectedOrder)} target="_blank" rel="noreferrer" className="px-2.5 py-2 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+                                                            <i className="fab fa-whatsapp mr-1"></i>Chat Klien
+                                                        </a>
+                                                    )}
+                                                    {buildClientInvoiceWaUrl(selectedOrder) && (
+                                                        <a href={buildClientInvoiceWaUrl(selectedOrder)} target="_blank" rel="noreferrer" className="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">
+                                                            <i className="fab fa-whatsapp mr-1"></i>{selectedOrder.status === 'Penawaran' ? 'Kirim Penawaran' : 'Kirim Invoice'}
+                                                        </a>
+                                                    )}
+                                                    <button type="button" onClick={() => copyText(generateInvoiceLink(selectedOrder.id), 'Link dokumen disalin!')} className="px-2.5 py-2 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold">
                                                         <i className="fas fa-link mr-1"></i>Copy Link
                                                     </button>
-                                                    <button type="button" onClick={() => handleDeleteOrder(selectedOrder.id)} className="px-3 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 text-xs font-bold">
+                                                    <button type="button" onClick={() => handleDeleteOrder(selectedOrder.id)} className="px-2.5 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 text-xs font-bold">
                                                         <i className="fas fa-trash"></i>
                                                     </button>
                                                 </>
@@ -2756,7 +3152,7 @@
                                                 </span>
                                             )}
                                             <button type="submit" disabled={isSaving} className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold shadow">
-                                                {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
+                                                {isSaving ? 'Menyimpan...' : hasOrderDateChanged && splitOnDateChange ? 'Simpan & Buat Invoice Baru' : 'Simpan Perubahan'}
                                             </button>
                                         </div>
                                     </div>
