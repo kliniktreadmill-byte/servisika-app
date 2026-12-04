@@ -46,7 +46,9 @@
         const formatRupiah = (number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(number || 0);
         const formatNumberStr = (val) => (val ?? '').toString().replace(/[^0-9]/g, '').replace(/\B(?=(\d{3})+(?!\d))/g, ".");
         const normalizeKey = (str) => (str || '').trim().toLowerCase().replace(/\s+/g, ' ');
-        
+        const getUnitDisplayName = (rawName) => (rawName || '').trim() || 'Alat Lainnya (Tanpa Nama)';
+        const getUnitKey = (rawName) => normalizeKey(getUnitDisplayName(rawName));
+
         const getCleanPhone = (phone) => {
             let cleanPhone = (phone || '').replace(/[\D\s-]/g, '');
             if (!cleanPhone) return '';
@@ -111,11 +113,12 @@
             const [role, setRole] = useState(null);
             const [currentUser, setCurrentUser] = useState(null);
             const [loginError, setLoginError] = useState('');
+            const [loginMode, setLoginMode] = useState('admin');
 
             const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
             const showToast = (message, type = 'success') => {
                 setToast({ show: true, message, type });
-                setTimeout(() => setToast(prev => ({ ...prev, show: false })), 3000);
+                setTimeout(() => setToast(prev => ({ ...prev, show: false })), 4000);
             };
 
             const copyText = (text, successMsg = 'Berhasil disalin!') => {
@@ -158,6 +161,11 @@
             const [selectedSparepartUnit, setSelectedSparepartUnit] = useState(null);
             const [unitDetailSearch, setUnitDetailSearch] = useState('');
 
+            const [selectedUnitKeys, setSelectedUnitKeys] = useState([]);
+            const [showRenameUnitModal, setShowRenameUnitModal] = useState(false);
+            const [renameTargetKeys, setRenameTargetKeys] = useState([]);
+            const [renameNewName, setRenameNewName] = useState('');
+
             const [financeFilter, setFinanceFilter] = useState(() => {
                 try {
                     const saved = localStorage.getItem('svk_financeFilter');
@@ -175,6 +183,8 @@
             const [showOrderModal, setShowOrderModal] = useState(false);
             const [selectedOrder, setSelectedOrder] = useState(null);
             const [modalParts, setModalParts] = useState([]);
+            const [orderUnitInput, setOrderUnitInput] = useState('');
+            const [showUnitPickerList, setShowUnitPickerList] = useState(false);
             const [saveSuccessBadge, setSaveSuccessBadge] = useState(false);
             const [quickViewOrder, setQuickViewOrder] = useState(null);
 
@@ -333,6 +343,7 @@
             };
 
             const isPublicSchedule = role === 'public_schedule';
+            const isAdmin = role === 'admin';
 
             const kasBerjalan = useMemo(() => {
                 return transactions
@@ -396,6 +407,24 @@
                 return getTechColorObj(found?.color || 'slate');
             };
 
+            const openEditOrder = (order) => {
+                setSelectedOrder(order);
+                setModalParts(order.order_parts && order.order_parts.length > 0 ? order.order_parts : []);
+                setOrderUnitInput(order.unit || '');
+                setShowUnitPickerList(false);
+                setSaveSuccessBadge(false);
+                setShowOrderModal(true);
+            };
+
+            const openNewOrder = (presetDate = '') => {
+                setSelectedOrder(presetDate ? { __isNew: true, date: presetDate } : null);
+                setModalParts([{ name: 'Jasa Layanan Servis Kunjungan', price: 250000, warranty_months: 0, is_estimate: false, estimate_text: '' }]);
+                setOrderUnitInput('');
+                setShowUnitPickerList(false);
+                setSaveSuccessBadge(false);
+                setShowOrderModal(true);
+            };
+
             const handleOCR = async (e) => {
                 const file = e.target.files[0];
                 if (!file) return;
@@ -441,19 +470,13 @@
                 const extractDate = (lines) => {
                     for (let line of lines) {
                         const isoMatch = line.match(/(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
-                        if (isoMatch) {
-                            return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
-                        }
+                        if (isoMatch) return `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
                         const dmyMatch = line.match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})/);
-                        if (dmyMatch) {
-                            return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
-                        }
+                        if (dmyMatch) return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
                         const textMonthMatch = line.match(/(\d{1,2})\s+([a-zA-Z]+)\s+(\d{4})/);
                         if (textMonthMatch) {
                             const mKey = textMonthMatch[2].toLowerCase();
-                            if (monthMap[mKey]) {
-                                return `${textMonthMatch[3]}-${monthMap[mKey]}-${textMonthMatch[1].padStart(2, '0')}`;
-                            }
+                            if (monthMap[mKey]) return `${textMonthMatch[3]}-${monthMap[mKey]}-${textMonthMatch[1].padStart(2, '0')}`;
                         }
                     }
                     return '';
@@ -519,7 +542,7 @@
                         customer: o.customer || 'Tanpa Nama',
                         phone: o.phone || '',
                         address: o.address || '',
-                        unit: o.unit || '',
+                        unit: (o.unit || '').trim(),
                         issue: o.issue || '',
                         technician_name: o.technician_name || 'Belum Ditugaskan',
                         status: 'Proses',
@@ -554,7 +577,7 @@
                     showToast(`Berhasil menyimpan ${ordersToInsert.length} jadwal orderan!`);
                 } catch (error) {
                     console.error("Gagal simpan massal:", error);
-                    showToast("Gagal menyimpan data massal ke database.", 'error');
+                    showToast(`Gagal simpan massal: ${error?.message || 'Cek koneksi'}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -572,16 +595,17 @@
                 const date = formData.get('date') ?? selectedOrder.date;
                 const technician_name = formData.get('technician') ?? selectedOrder.technician_name;
                 const time_estimate = formData.get('time_estimate') ?? selectedOrder.time_estimate ?? '';
-                const unit = formData.get('unit') ?? selectedOrder.unit;
+                const unit = (orderUnitInput ?? formData.get('unit') ?? selectedOrder.unit ?? '').trim();
                 const issue = formData.get('issue') ?? selectedOrder.issue;
                 const maps_link = formData.get('maps_link') ?? selectedOrder.maps_link ?? '';
                 const vendor_name = formData.get('vendor_name') ?? selectedOrder.vendor_name ?? '';
 
                 try {
-                    await supabase.from('orders').update({
+                    const { error: updErr } = await supabase.from('orders').update({
                         status, notes, customer, address, phone, date,
                         technician_name, time_estimate, unit, issue, maps_link, vendor_name
                     }).eq('id', selectedOrder.id);
+                    if (updErr) throw updErr;
 
                     await supabase.from('order_parts').delete().eq('order_id', selectedOrder.id);
                     const partsToInsert = modalParts.filter(p => (p.name || '').trim() !== '').map(p => {
@@ -589,7 +613,7 @@
                         const absPrice = parseCurrency(p.price);
                         return {
                             order_id: selectedOrder.id,
-                            name: p.name,
+                            name: p.name.trim(),
                             price: isNeg ? -absPrice : absPrice,
                             warranty_months: Number(p.warranty_months || 0),
                             is_estimate: Boolean(p.is_estimate),
@@ -625,6 +649,7 @@
                         if (refreshed) {
                             setSelectedOrder(refreshed);
                             setModalParts(refreshed.order_parts || []);
+                            setOrderUnitInput(refreshed.unit || '');
                         }
                     }
 
@@ -632,7 +657,7 @@
                     setTimeout(() => setSaveSuccessBadge(false), 3000);
                 } catch (error) {
                     console.error("Gagal simpan:", error);
-                    showToast('Gagal menyimpan data ke database.', 'error');
+                    showToast(`Gagal menyimpan: ${error?.message || 'Cek database'}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -647,7 +672,7 @@
                     customer: formData.get('customer'),
                     phone: formData.get('phone') || '',
                     address: formData.get('address') || '',
-                    unit: formData.get('unit') || '',
+                    unit: (orderUnitInput || formData.get('unit') || '').trim(),
                     issue: formData.get('issue') || '',
                     technician_name: formData.get('technician') || 'Belum Ditugaskan',
                     status: formData.get('status') || 'Proses',
@@ -671,7 +696,7 @@
                     }
                 } catch (err) {
                     console.error(err);
-                    showToast('Gagal membuat jadwal baru.', 'error');
+                    showToast(`Gagal membuat jadwal: ${err?.message || 'Cek koneksi'}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -694,6 +719,8 @@
                 const nextOrder = navigableOrders[nextIdx];
                 setSelectedOrder(nextOrder);
                 setModalParts(nextOrder.order_parts || []);
+                setOrderUnitInput(nextOrder.unit || '');
+                setShowUnitPickerList(false);
                 setSaveSuccessBadge(false);
             };
 
@@ -727,7 +754,7 @@
                     showToast('Transaksi kas berhasil dicatat!');
                 } catch (err) {
                     console.error(err);
-                    showToast('Gagal menyimpan transaksi.', 'error');
+                    showToast(`Gagal menyimpan transaksi: ${err?.message || ''}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -770,9 +797,17 @@
                     setEditingTech(null);
                 } catch (error) {
                     console.error("Gagal simpan teknisi:", error);
-                    showToast("Gagal menyimpan data teknisi.", 'error');
+                    showToast(`Gagal simpan teknisi: ${error?.message || ''}`, 'error');
                 } finally {
                     setIsSaving(false);
+                }
+            };
+
+            const handleDeleteTechnician = async (id, name) => {
+                if (window.confirm(`Yakin ingin menghapus teknisi ${name}?`)) {
+                    await supabase.from('technicians').delete().eq('id', id);
+                    setTechnicians(technicians.filter(t => t.id !== id));
+                    showToast('Data teknisi dihapus.');
                 }
             };
 
@@ -803,7 +838,7 @@
                     setShowVendorModal(false);
                 } catch (error) {
                     console.error("Gagal simpan vendor:", error);
-                    showToast("Gagal menyimpan vendor.", 'error');
+                    showToast(`Gagal simpan vendor: ${error?.message || ''}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -849,7 +884,8 @@
                     setEditingSparepart(null);
                 } catch (err) {
                     console.error(err);
-                    showToast('Gagal menyimpan sparepart. Pastikan tabel spareparts sudah dibuat di Supabase.', 'error');
+                    const detail = err?.message || err?.details || 'Periksa tabel spareparts di Supabase';
+                    showToast(`Gagal menyimpan: ${detail}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -862,34 +898,71 @@
                     showToast('Catatan manual sparepart dihapus.');
                 }
             };
-            const handleDeleteTechnician = async (id, name) => {
-                if (window.confirm(`Yakin ingin menghapus teknisi ${name}?`)) {
-                    await supabase.from('technicians').delete().eq('id', id);
-                    setTechnicians(technicians.filter(t => t.id !== id));
-                    showToast('Data teknisi dihapus.');
+
+            const toggleSelectUnitKey = (unitKey) => {
+                setSelectedUnitKeys(prev =>
+                    prev.includes(unitKey) ? prev.filter(k => k !== unitKey) : [...prev, unitKey]
+                );
+            };
+
+            const openRenameUnitsModal = (keys, defaultName = '') => {
+                if (!keys || keys.length === 0) return;
+                setRenameTargetKeys(keys);
+                setRenameNewName(defaultName);
+                setShowRenameUnitModal(true);
+            };
+
+            const handleRenameUnits = async (e) => {
+                e.preventDefault();
+                const cleanNewName = (renameNewName || '').trim();
+                if (!cleanNewName) {
+                    showToast('Nama alat baru tidak boleh kosong!', 'error');
+                    return;
+                }
+                setIsSaving(true);
+                try {
+                    const matchingOrderIds = orders
+                        .filter(o => renameTargetKeys.includes(getUnitKey(o.unit)))
+                        .map(o => o.id);
+                    const matchingSpIds = spareparts
+                        .filter(sp => renameTargetKeys.includes(getUnitKey(sp.unit_name)))
+                        .map(sp => sp.id);
+
+                    if (matchingOrderIds.length > 0) {
+                        const { error: ordErr } = await supabase
+                            .from('orders')
+                            .update({ unit: cleanNewName })
+                            .in('id', matchingOrderIds);
+                        if (ordErr) throw ordErr;
+                    }
+
+                    if (matchingSpIds.length > 0) {
+                        const { error: spErr } = await supabase
+                            .from('spareparts')
+                            .update({ unit_name: cleanNewName })
+                            .in('id', matchingSpIds);
+                        if (spErr) throw spErr;
+                    }
+
+                    setOrders(prev => prev.map(o => matchingOrderIds.includes(o.id) ? { ...o, unit: cleanNewName } : o));
+                    setSpareparts(prev => prev.map(sp => matchingSpIds.includes(sp.id) ? { ...sp, unit_name: cleanNewName } : sp));
+
+                    if (selectedSparepartUnit && renameTargetKeys.includes(selectedSparepartUnit)) {
+                        setSelectedSparepartUnit(getUnitKey(cleanNewName));
+                    }
+
+                    setSelectedUnitKeys([]);
+                    setShowRenameUnitModal(false);
+                    setRenameTargetKeys([]);
+                    setRenameNewName('');
+                    showToast(`Berhasil disamakan ke "${cleanNewName}" (${matchingOrderIds.length} jadwal diperbarui)!`);
+                } catch (err) {
+                    console.error(err);
+                    showToast(`Gagal mengubah nama alat: ${err?.message || 'Cek koneksi'}`, 'error');
+                } finally {
+                    setIsSaving(false);
                 }
             };
-
-            const isAdmin = role === 'admin';
-            const [loginMode, setLoginMode] = useState('admin');
-
-            const openEditOrder = (order) => {
-                setSelectedOrder(order);
-                setModalParts(order.order_parts && order.order_parts.length > 0 ? order.order_parts : []);
-                setSaveSuccessBadge(false);
-                setShowOrderModal(true);
-            };
-
-            const openNewOrder = (presetDate = '') => {
-                setSelectedOrder(null);
-                setModalParts([{ name: 'Jasa Layanan Servis Kunjungan', price: 250000, warranty_months: 0, is_estimate: false, estimate_text: '' }]);
-                setSaveSuccessBadge(false);
-                if (presetDate) {
-                    setSelectedOrder({ __isNew: true, date: presetDate });
-                }
-                setShowOrderModal(true);
-            };
-
             const getStatusBadgeClass = (status) => {
                 switch (status) {
                     case 'Proses': return 'bg-blue-100 text-blue-700 border-blue-200';
@@ -1009,13 +1082,14 @@
                 const unitMap = {};
 
                 const ensureUnit = (rawName) => {
-                    const cleanName = (rawName || '').trim() || 'Alat Lainnya (Tanpa Nama)';
-                    const uKey = normalizeKey(cleanName);
+                    const cleanName = getUnitDisplayName(rawName);
+                    const uKey = getUnitKey(rawName);
                     if (!unitMap[uKey]) {
                         unitMap[uKey] = {
                             unitKey: uKey,
                             unitName: cleanName,
                             partsMap: {},
+                            orderIds: new Set(),
                             latestDate: ''
                         };
                     }
@@ -1038,8 +1112,9 @@
 
                 orders.forEach(order => {
                     const parts = order.order_parts || [];
-                    if (parts.length === 0) return;
+                    if (!(order.unit || '').trim() && parts.length === 0) return;
                     const unitObj = ensureUnit(order.unit);
+                    unitObj.orderIds.add(order.id);
                     const orderDate = order.date || (order.created_at || '').substring(0, 10) || '';
                     if (orderDate && (!unitObj.latestDate || orderDate > unitObj.latestDate)) {
                         unitObj.latestDate = orderDate;
@@ -1102,12 +1177,26 @@
                             unitKey: u.unitKey,
                             unitName: u.unitName,
                             latestDate: u.latestDate,
+                            orderCount: u.orderIds.size,
                             parts: partsList,
                             totalHistoryCount: partsList.reduce((acc, p) => acc + p.history.length, 0)
                         };
                     })
                     .sort((a, b) => (b.latestDate || '').localeCompare(a.latestDate || '') || a.unitName.localeCompare(b.unitName));
             }, [orders, spareparts]);
+
+            const knownUnitNames = useMemo(() => {
+                return unitSparepartCatalog
+                    .map(u => u.unitName)
+                    .filter(name => name && name !== 'Alat Lainnya (Tanpa Nama)')
+                    .sort((a, b) => a.localeCompare(b));
+            }, [unitSparepartCatalog]);
+
+            const filteredUnitPickerNames = useMemo(() => {
+                const q = (orderUnitInput || '').toLowerCase().trim();
+                if (!q) return knownUnitNames;
+                return knownUnitNames.filter(name => name.toLowerCase().includes(q));
+            }, [knownUnitNames, orderUnitInput]);
 
             const filteredUnitCatalog = useMemo(() => {
                 const q = sparepartSearch.toLowerCase().trim();
@@ -1140,7 +1229,7 @@
 
                     return (
                         <div className="space-y-4 fade-in">
-                            <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
                                 <button
                                     type="button"
                                     onClick={() => { setSelectedSparepartUnit(null); setUnitDetailSearch(''); }}
@@ -1149,16 +1238,25 @@
                                     <i className="fas fa-arrow-left"></i> Kembali ke Daftar Alat
                                 </button>
                                 {canAdminEdit && (
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setEditingSparepart({ unit_name: activeUnitGroup.unitName, part_name: '', price: '', admin_notes: '' });
-                                            setShowSparepartModal(true);
-                                        }}
-                                        className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
-                                    >
-                                        <i className="fas fa-plus"></i> Tambah Part di Alat Ini
-                                    </button>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => openRenameUnitsModal([activeUnitGroup.unitKey], activeUnitGroup.unitName)}
+                                            className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                                        >
+                                            <i className="fas fa-pen"></i> Edit Nama Alat
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setEditingSparepart({ unit_name: activeUnitGroup.unitName, part_name: '', price: '', admin_notes: '' });
+                                                setShowSparepartModal(true);
+                                            }}
+                                            className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                                        >
+                                            <i className="fas fa-plus"></i> Tambah Part di Alat Ini
+                                        </button>
+                                    </div>
                                 )}
                             </div>
 
@@ -1166,7 +1264,7 @@
                                 <p className="text-[11px] font-bold uppercase tracking-wider text-red-200">DATA SPAREPART KHUSUS ALAT</p>
                                 <h2 className="text-xl sm:text-2xl font-black mt-0.5">{activeUnitGroup.unitName}</h2>
                                 <p className="text-xs text-red-100 mt-1">
-                                    {activeUnitGroup.parts.length} jenis part/jasa • {activeUnitGroup.totalHistoryCount} total riwayat tercatat
+                                    {activeUnitGroup.parts.length} jenis part/jasa • {activeUnitGroup.totalHistoryCount} riwayat • {activeUnitGroup.orderCount} jadwal terkait
                                     {activeUnitGroup.latestDate ? ` • Update terakhir: ${activeUnitGroup.latestDate}` : ''}
                                 </p>
                             </div>
@@ -1187,7 +1285,7 @@
 
                             {visibleParts.length === 0 ? (
                                 <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-400 text-sm">
-                                    Tidak ada sparepart yang cocok di alat ini.
+                                    Belum ada catatan sparepart yang cocok di alat ini.
                                 </div>
                             ) : (
                                 <div className="space-y-4">
@@ -1359,13 +1457,15 @@
                     );
                 }
 
+                const firstSelectedUnitObj = unitSparepartCatalog.find(u => u.unitKey === selectedUnitKeys[0]);
+
                 return (
                     <div className="space-y-4 fade-in">
                         <div className="flex flex-wrap justify-between items-center gap-3">
                             <div>
                                 <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900">Data Sparepart per Alat</h2>
                                 <p className="text-xs text-slate-500">
-                                    Otomatis tercatat dari seluruh riwayat penjadwalan. Pilih 1 jenis alat untuk melihat daftar sparepart & harga terbarunya.
+                                    Otomatis tercatat dari penjadwalan. {canAdminEdit ? 'Centang beberapa alat yang beda ejaan untuk digabung & disamakan otomatis ke semua jadwal.' : 'Pilih 1 alat untuk lihat daftar part & harga terbaru.'}
                                 </p>
                             </div>
                             {canAdminEdit && (
@@ -1379,6 +1479,39 @@
                             )}
                         </div>
 
+                        {canAdminEdit && selectedUnitKeys.length > 0 && (
+                            <div className="sticky top-2 z-20 bg-slate-900 text-white p-3.5 rounded-2xl shadow-lg flex flex-wrap justify-between items-center gap-3 fade-in">
+                                <div className="flex items-center gap-2.5">
+                                    <span className="w-7 h-7 rounded-lg bg-red-600 text-white font-black text-xs flex items-center justify-center">
+                                        {selectedUnitKeys.length}
+                                    </span>
+                                    <div>
+                                        <p className="text-xs sm:text-sm font-extrabold">
+                                            {selectedUnitKeys.length === 1 ? '1 jenis alat dipilih' : `${selectedUnitKeys.length} jenis alat dipilih untuk digabung`}
+                                        </p>
+                                        <p className="text-[11px] text-slate-300">Perubahan nama akan otomatis diterapkan ke semua jadwal terkait.</p>
+                                    </div>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => setSelectedUnitKeys([])}
+                                        className="px-3 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-xs font-bold"
+                                    >
+                                        Batal
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => openRenameUnitsModal(selectedUnitKeys, firstSelectedUnitObj?.unitName || '')}
+                                        className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold flex items-center gap-1.5 shadow"
+                                    >
+                                        <i className="fas fa-object-group"></i>
+                                        {selectedUnitKeys.length > 1 ? 'Gabung & Samakan Nama' : 'Edit Nama Alat'}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
                         <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm">
                             <div className="relative">
                                 <i className="fas fa-search absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
@@ -1387,7 +1520,7 @@
                                     value={sparepartSearch}
                                     onChange={(e) => setSparepartSearch(e.target.value)}
                                     autoComplete="off"
-                                    placeholder="Cari nama alat (mis: Treadmill Twen) atau nama sparepart..."
+                                    placeholder="Cari nama alat (mis: Kettler, Twen) atau nama sparepart..."
                                     className="w-full pl-9 pr-4 py-2.5 text-sm rounded-xl border border-slate-200 focus:border-red-500 outline-none"
                                 />
                             </div>
@@ -1399,44 +1532,79 @@
                             </div>
                         ) : (
                             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                                {filteredUnitCatalog.map(unitGroup => (
-                                    <div
-                                        key={unitGroup.unitKey}
-                                        onClick={() => { setSelectedSparepartUnit(unitGroup.unitKey); setUnitDetailSearch(''); }}
-                                        className="cursor-pointer bg-white rounded-2xl p-4 border border-slate-200 hover:border-red-400 hover:shadow-md shadow-sm transition flex flex-col justify-between gap-3"
-                                    >
-                                        <div>
-                                            <div className="flex justify-between items-start gap-2">
-                                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-50 text-red-700 text-[10px] font-extrabold uppercase">
-                                                    <i className="fas fa-dumbbell"></i> Unit Alat
-                                                </span>
-                                                <span className="text-[11px] font-bold text-slate-400">{unitGroup.latestDate || '-'}</span>
+                                {filteredUnitCatalog.map(unitGroup => {
+                                    const isChecked = selectedUnitKeys.includes(unitGroup.unitKey);
+                                    return (
+                                        <div
+                                            key={unitGroup.unitKey}
+                                            onClick={() => { setSelectedSparepartUnit(unitGroup.unitKey); setUnitDetailSearch(''); }}
+                                            className={`cursor-pointer rounded-2xl p-4 border shadow-sm transition flex flex-col justify-between gap-3 ${
+                                                isChecked
+                                                    ? 'bg-red-50/40 border-red-400 ring-2 ring-red-200'
+                                                    : 'bg-white border-slate-200 hover:border-red-400 hover:shadow-md'
+                                            }`}
+                                        >
+                                            <div>
+                                                <div className="flex justify-between items-start gap-2">
+                                                    <div className="flex items-center gap-2">
+                                                        {canAdminEdit && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={(e) => { e.stopPropagation(); toggleSelectUnitKey(unitGroup.unitKey); }}
+                                                                title="Centang untuk edit/gabung nama alat"
+                                                                className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center transition shrink-0 ${
+                                                                    isChecked
+                                                                        ? 'bg-red-600 border-red-600 text-white'
+                                                                        : 'bg-white border-slate-300 text-transparent hover:border-red-400'
+                                                                }`}
+                                                            >
+                                                                <i className="fas fa-check text-[11px]"></i>
+                                                            </button>
+                                                        )}
+                                                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-50 text-red-700 text-[10px] font-extrabold uppercase">
+                                                            <i className="fas fa-dumbbell"></i> {unitGroup.orderCount} Jadwal
+                                                        </span>
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5">
+                                                        <span className="text-[11px] font-bold text-slate-400">{unitGroup.latestDate || '-'}</span>
+                                                        {canAdminEdit && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={(e) => { e.stopPropagation(); openRenameUnitsModal([unitGroup.unitKey], unitGroup.unitName); }}
+                                                                title="Edit nama alat ini"
+                                                                className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center"
+                                                            >
+                                                                <i className="fas fa-pen text-[10px]"></i>
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                                <h3 className="font-black text-slate-900 text-base mt-2.5 leading-snug">{unitGroup.unitName}</h3>
+                                                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                                                    {unitGroup.parts.slice(0, 3).map(p => (
+                                                        <span key={p.partKey} className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-semibold truncate max-w-[160px]">
+                                                            {p.partName}
+                                                        </span>
+                                                    ))}
+                                                    {unitGroup.parts.length > 3 && (
+                                                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-400 text-[10px] font-bold">
+                                                            +{unitGroup.parts.length - 3} lainnya
+                                                        </span>
+                                                    )}
+                                                </div>
                                             </div>
-                                            <h3 className="font-black text-slate-900 text-base mt-2.5 leading-snug">{unitGroup.unitName}</h3>
-                                            <div className="mt-2.5 flex flex-wrap gap-1.5">
-                                                {unitGroup.parts.slice(0, 3).map(p => (
-                                                    <span key={p.partKey} className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-semibold truncate max-w-[160px]">
-                                                        {p.partName}
-                                                    </span>
-                                                ))}
-                                                {unitGroup.parts.length > 3 && (
-                                                    <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-400 text-[10px] font-bold">
-                                                        +{unitGroup.parts.length - 3} lainnya
-                                                    </span>
-                                                )}
-                                            </div>
-                                        </div>
 
-                                        <div className="pt-3 border-t border-slate-100 flex justify-between items-center text-xs">
-                                            <span className="font-bold text-slate-600">
-                                                {unitGroup.parts.length} Part • {unitGroup.totalHistoryCount} Riwayat
-                                            </span>
-                                            <span className="font-extrabold text-red-600">
-                                                Buka <i className="fas fa-chevron-right ml-1 text-[10px]"></i>
-                                            </span>
+                                            <div className="pt-3 border-t border-slate-100 flex justify-between items-center text-xs">
+                                                <span className="font-bold text-slate-600">
+                                                    {unitGroup.parts.length} Part • {unitGroup.totalHistoryCount} Riwayat
+                                                </span>
+                                                <span className="font-extrabold text-red-600">
+                                                    Buka <i className="fas fa-chevron-right ml-1 text-[10px]"></i>
+                                                </span>
+                                            </div>
                                         </div>
-                                    </div>
-                                ))}
+                                    );
+                                })}
                             </div>
                         )}
                     </div>
@@ -1886,11 +2054,14 @@
                 { id: 'vendor', label: 'Data Vendor', icon: 'fa-building' }
             ];
 
+            const renameTargetUnits = unitSparepartCatalog.filter(u => renameTargetKeys.includes(u.unitKey));
+            const renameAffectedOrderCount = orders.filter(o => renameTargetKeys.includes(getUnitKey(o.unit))).length;
+
             return (
                 <div className="min-h-screen bg-slate-50 flex flex-col md:flex-row">
                     {toast.show && (
-                        <div className={`fixed bottom-5 right-5 z-[100] px-4 py-3 rounded-xl shadow-lg text-xs sm:text-sm font-bold text-white flex items-center gap-2 fade-in ${toast.type === 'error' ? 'bg-red-600' : 'bg-emerald-600'}`}>
-                            <i className={`fas ${toast.type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'}`}></i>
+                        <div className={`fixed bottom-5 right-5 z-[100] px-4 py-3 rounded-xl shadow-lg text-xs sm:text-sm font-bold text-white flex items-center gap-2 fade-in max-w-[90vw] ${toast.type === 'error' ? 'bg-red-600' : 'bg-emerald-600'}`}>
+                            <i className={`fas ${toast.type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'} shrink-0`}></i>
                             <span>{toast.message}</span>
                         </div>
                     )}
@@ -1915,7 +2086,10 @@
                                             key={item.id}
                                             onClick={() => {
                                                 setActiveTab(item.id);
-                                                if (item.id === 'sparepart') setSelectedSparepartUnit(null);
+                                                if (item.id === 'sparepart') {
+                                                    setSelectedSparepartUnit(null);
+                                                    setSelectedUnitKeys([]);
+                                                }
                                                 setIsMobileMenuOpen(false);
                                             }}
                                             className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-bold transition ${activeTab === item.id ? 'bg-red-600 text-white shadow-md shadow-red-200' : 'text-slate-600 hover:bg-slate-100'}`}
@@ -2439,11 +2613,58 @@
                                             <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">No. HP / WhatsApp</label>
                                             <input type="text" name="phone" autoComplete="off" defaultValue={selectedOrder?.phone || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
                                         </div>
-                                        <div>
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Unit Alat</label>
-                                            <input type="text" name="unit" autoComplete="off" defaultValue={selectedOrder?.unit || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
+                                        <div className="sm:col-span-2">
+                                            <div className="flex justify-between items-center mb-1">
+                                                <label className="block text-[11px] font-bold text-slate-500 uppercase">Unit Alat</label>
+                                                {knownUnitNames.length > 0 && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setShowUnitPickerList(!showUnitPickerList)}
+                                                        className="text-[11px] font-bold text-red-600 hover:text-red-700"
+                                                    >
+                                                        <i className={`fas ${showUnitPickerList ? 'fa-chevron-up' : 'fa-list-ul'} mr-1`}></i>
+                                                        {showUnitPickerList ? 'Tutup Daftar Alat' : `Pilih dari ${knownUnitNames.length} Alat Tersedia`}
+                                                    </button>
+                                                )}
+                                            </div>
+                                            <input
+                                                type="text"
+                                                name="unit"
+                                                autoComplete="off"
+                                                value={orderUnitInput}
+                                                onChange={(e) => setOrderUnitInput(e.target.value)}
+                                                placeholder="Ketik nama alat atau klik 'Pilih dari Alat Tersedia'..."
+                                                className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-red-500 outline-none font-semibold"
+                                            />
+                                            {showUnitPickerList && knownUnitNames.length > 0 && (
+                                                <div className="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 max-h-40 overflow-y-auto">
+                                                    <p className="text-[10px] font-bold uppercase text-slate-400 mb-1.5">
+                                                        Ketuk nama alat yang sudah ada agar ejaan seragam:
+                                                    </p>
+                                                    {filteredUnitPickerNames.length === 0 ? (
+                                                        <p className="text-[11px] text-slate-400 italic">Tidak ada yang cocok — akan tersimpan sebagai nama alat baru.</p>
+                                                    ) : (
+                                                        <div className="flex flex-wrap gap-1.5">
+                                                            {filteredUnitPickerNames.map((uName, idx) => (
+                                                                <button
+                                                                    key={idx}
+                                                                    type="button"
+                                                                    onClick={() => { setOrderUnitInput(uName); setShowUnitPickerList(false); }}
+                                                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                                                                        normalizeKey(orderUnitInput) === normalizeKey(uName)
+                                                                            ? 'bg-red-600 text-white border-red-600'
+                                                                            : 'bg-white text-slate-700 border-slate-200 hover:border-red-400 hover:text-red-700'
+                                                                    }`}
+                                                                >
+                                                                    {uName}
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
                                         </div>
-                                        <div>
+                                        <div className="sm:col-span-2">
                                             <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Vendor (Opsional)</label>
                                             <select name="vendor_name" defaultValue={selectedOrder?.vendor_name || ''} onChange={(e) => e.target.blur()} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none bg-white">
                                                 <option value="">Bukan Vendor / Rumahan</option>
@@ -2538,6 +2759,69 @@
                                                 {isSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
                                             </button>
                                         </div>
+                                    </div>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+
+                    {showRenameUnitModal && (
+                        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
+                            <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden fade-in">
+                                <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center">
+                                    <h3 className="font-extrabold text-sm">
+                                        {renameTargetKeys.length > 1 ? `Gabung & Samakan ${renameTargetKeys.length} Nama Alat` : 'Edit Nama Alat'}
+                                    </h3>
+                                    <button type="button" onClick={() => setShowRenameUnitModal(false)} className="text-slate-400 hover:text-white">
+                                        <i className="fas fa-times"></i>
+                                    </button>
+                                </div>
+                                <form onSubmit={handleRenameUnits} autoComplete="off" className="p-5 space-y-4">
+                                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                                        <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                            Nama alat yang akan diubah ({renameAffectedOrderCount} jadwal terkait):
+                                        </p>
+                                        <div className="flex flex-wrap gap-1.5">
+                                            {renameTargetUnits.map(u => (
+                                                <button
+                                                    key={u.unitKey}
+                                                    type="button"
+                                                    onClick={() => setRenameNewName(u.unitName)}
+                                                    title="Klik untuk pakai nama ini"
+                                                    className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-red-400 text-xs font-bold text-slate-700"
+                                                >
+                                                    {u.unitName} <span className="text-slate-400 font-normal">({u.orderCount})</span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                        <p className="text-[10px] text-slate-400">Tip: Klik salah satu nama di atas jika ingin langsung memakainya sebagai nama patokan.</p>
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Alat Baru (Seragam)</label>
+                                        <input
+                                            type="text"
+                                            required
+                                            autoComplete="off"
+                                            value={renameNewName}
+                                            onChange={(e) => setRenameNewName(e.target.value)}
+                                            placeholder="Contoh: Treadmill Kettler Pacer"
+                                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 focus:border-red-500 text-sm font-bold outline-none"
+                                        />
+                                    </div>
+
+                                    <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-[11px] text-blue-900">
+                                        <i className="fas fa-sync-alt mr-1.5 text-blue-600"></i>
+                                        Semua jadwal di menu <strong>Jadwal & Order</strong> serta catatan <strong>Data Sparepart</strong> yang memakai nama di atas akan otomatis berubah dan menyatu jadi 1 alat ini.
+                                    </div>
+
+                                    <div className="flex gap-2">
+                                        <button type="button" onClick={() => setShowRenameUnitModal(false)} className="flex-1 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs">
+                                            Batal
+                                        </button>
+                                        <button type="submit" disabled={isSaving} className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs shadow">
+                                            {isSaving ? 'Memperbarui...' : 'Simpan & Sinkronkan'}
+                                        </button>
                                     </div>
                                 </form>
                             </div>
@@ -2688,7 +2972,7 @@
                                 >
                                     <div>
                                         <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Alat / Kategori Unit</label>
-                                        <input type="text" name="unit_name" required autoComplete="off" defaultValue={editingSparepart?.unit_name || ''} placeholder="Contoh: Treadmill Twen / Shua X5" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none" />
+                                        <input type="text" name="unit_name" required autoComplete="off" defaultValue={editingSparepart?.unit_name || ''} placeholder="Contoh: Treadmill Kettler Pacer / Twen" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none" />
                                     </div>
                                     <div>
                                         <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Sparepart / Penggantian</label>
@@ -2704,7 +2988,7 @@
                                             autoComplete="off"
                                             defaultValue={editingSparepart?.price ? formatNumberStr(editingSparepart.price) : ''}
                                             onInput={(e) => { e.target.value = formatNumberStr(e.target.value); }}
-                                            placeholder="Contoh: 850000"
+                                            placeholder="Contoh: 650000"
                                             className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold outline-none"
                                         />
                                     </div>
@@ -2713,7 +2997,7 @@
                                             <i className="fas fa-lock mr-1"></i>Deskripsi / Catatan Khusus Admin
                                         </label>
                                         <p className="text-[10px] text-amber-700 mb-1.5">Hanya bisa dilihat oleh Admin (tidak akan muncul di halaman Teknisi).</p>
-                                        <textarea name="admin_notes" rows="3" autoComplete="off" defaultValue={editingSparepart?.admin_notes || ''} placeholder="Misal: Harga modal, nama supplier, ukuran/spesifikasi detail part..." className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-white text-xs outline-none"></textarea>
+                                        <textarea name="admin_notes" rows="3" autoComplete="off" defaultValue={editingSparepart?.admin_notes || ''} placeholder="Misal: Torindo / Acron, ukuran 190J, harga modal, nama supplier..." className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-white text-xs outline-none"></textarea>
                                     </div>
                                     <button type="submit" disabled={isSaving} className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm shadow">
                                         {isSaving ? 'Menyimpan...' : 'Simpan Data Sparepart'}
