@@ -49,6 +49,19 @@
         const getUnitDisplayName = (rawName) => (rawName || '').trim() || 'Alat Lainnya (Tanpa Nama)';
         const getUnitKey = (rawName) => normalizeKey(getUnitDisplayName(rawName));
 
+        const isLikelyJasaName = (name) => {
+            const s = (name || '').trim().toLowerCase();
+            if (!s) return false;
+            return /\bjasa\b|servis kunjungan|service kunjungan|biaya kunjungan|biaya servis|biaya service|biaya cek|pengecekan|maintenance|perawatan rutin|transport|ongkir|bongkar pasang|instalasi|kalibrasi|pelumasan/i.test(s);
+        };
+
+        const isPartJasa = (part) => {
+            if (!part) return false;
+            if (part.item_type === 'jasa') return true;
+            if (part.item_type === 'sparepart') return isLikelyJasaName(part.name) && !part.part_description;
+            return isLikelyJasaName(part.name);
+        };
+
         const getCleanPhone = (phone) => {
             let cleanPhone = (phone || '').replace(/[\D\s-]/g, '');
             if (!cleanPhone) return '';
@@ -73,14 +86,17 @@
             'Komplain (Tindak Lanjut Garansi)'
         ].includes(status);
 
-        const TECH_FIELD_STATUSES = [
-            { value: 'Proses', label: 'Sedang Proses' },
-            { value: 'Selesai (Belum Bayar)', label: 'Selesai Pengerjaan' },
-            { value: 'Pending/Tunggu Sparepart', label: 'Pending / Tunggu Part' },
-            { value: 'Pengerjaan Lanjutan', label: 'Pengerjaan Lanjutan' },
-            { value: 'Penawaran', label: 'Ajukan Penawaran' },
-            { value: 'Jadwal Ulang', label: 'Jadwal Ulang' },
-            { value: 'Komplain (Tindak Lanjut Garansi)', label: 'Tindak Lanjut Garansi' }
+        const ALL_ORDER_STATUSES = [
+            'Proses',
+            'Penawaran',
+            'Pending/Tunggu Sparepart',
+            'Pengerjaan Lanjutan',
+            'Jadwal Ulang',
+            'Selesai (Belum Bayar)',
+            'Komplain (Tindak Lanjut Garansi)',
+            'Kunjungan Awal (Lanjut)',
+            'Lunas',
+            'Batal'
         ];
 
         const extractStartMinutes = (timeStr) => {
@@ -100,6 +116,51 @@
             const words = target.split(/\s+/).filter(Boolean);
             if (words.length > 2) return words.slice(-2).join(' ');
             return target || address.substring(0, 15);
+        };
+
+        const groupOrderPartsByUnit = (order) => {
+            const rawParts = order?.order_parts || [];
+            const fallbackUnit = (order?.unit || '').trim();
+            const groups = [];
+            const keyToIdx = {};
+
+            rawParts.forEach((p) => {
+                const uName = (p.unit_name || '').trim() || fallbackUnit || 'Unit Umum';
+                const uKey = normalizeKey(uName);
+                const resolvedType = p.item_type === 'jasa'
+                    ? 'jasa'
+                    : (p.item_type === 'sparepart' && !isLikelyJasaName(p.name))
+                        ? 'sparepart'
+                        : (isLikelyJasaName(p.name) ? 'jasa' : 'sparepart');
+
+                if (keyToIdx[uKey] === undefined) {
+                    keyToIdx[uKey] = groups.length;
+                    groups.push({
+                        gid: `grp-${groups.length}-${Date.now()}-${Math.random()}`,
+                        unitName: uName === 'Unit Umum' ? fallbackUnit : uName,
+                        parts: []
+                    });
+                }
+                groups[keyToIdx[uKey]].parts.push({
+                    id: p.id || null,
+                    name: p.name || '',
+                    price: p.price ?? 0,
+                    warranty_months: p.warranty_months ?? 0,
+                    item_type: resolvedType,
+                    part_description: p.part_description || '',
+                    is_estimate: Boolean(p.is_estimate),
+                    estimate_text: p.estimate_text || ''
+                });
+            });
+
+            if (groups.length === 0) {
+                groups.push({
+                    gid: `grp-0-${Date.now()}`,
+                    unitName: fallbackUnit,
+                    parts: []
+                });
+            }
+            return groups;
         };
 
         const TECH_COLORS = [
@@ -166,11 +227,8 @@
             const [calendarDate, setCalendarDate] = useState(new Date());
             const [showArchivedList, setShowArchivedList] = useState(false);
 
-            const [techActiveTab, setTechActiveTab] = useState('tugas');
-            const [techListFilter, setTechListFilter] = useState('aktif');
-            const [techExpandedOrderId, setTechExpandedOrderId] = useState(null);
-            const [techFormStatus, setTechFormStatus] = useState('Proses');
-            const [techFormNotes, setTechFormNotes] = useState('');
+            const [techActiveTab, setTechActiveTab] = useState('aktif');
+            const [techSearch, setTechSearch] = useState('');
 
             const [sparepartSearch, setSparepartSearch] = useState('');
             const [selectedSparepartUnit, setSelectedSparepartUnit] = useState(null);
@@ -197,11 +255,12 @@
 
             const [showOrderModal, setShowOrderModal] = useState(false);
             const [selectedOrder, setSelectedOrder] = useState(null);
-            const [modalParts, setModalParts] = useState([]);
-            const [orderUnitInput, setOrderUnitInput] = useState('');
+            const [orderUnitGroups, setOrderUnitGroups] = useState([]);
+            const [activeUnitPickerGroupIdx, setActiveUnitPickerGroupIdx] = useState(null);
+            const [partCatalogPickerTarget, setPartCatalogPickerTarget] = useState(null);
+            const [partCatalogPickerQuery, setPartCatalogPickerQuery] = useState('');
             const [editOrderDate, setEditOrderDate] = useState('');
             const [splitOnDateChange, setSplitOnDateChange] = useState(true);
-            const [showUnitPickerList, setShowUnitPickerList] = useState(false);
             const [saveSuccessBadge, setSaveSuccessBadge] = useState(false);
             const [quickViewOrder, setQuickViewOrder] = useState(null);
 
@@ -360,6 +419,7 @@
 
             const isPublicSchedule = role === 'public_schedule';
             const isAdmin = role === 'admin';
+            const isTech = role === 'teknisi';
 
             const getOrderTotal = (order) => {
                 return (order.order_parts || []).reduce((sum, p) => sum + (p.is_estimate ? 0 : Number(p.price || 0)), 0);
@@ -390,7 +450,8 @@
 
             const navigableOrders = useMemo(() => {
                 const todayStr = getLocalDateString(new Date());
-                return [...orders].sort((a, b) => {
+                const base = isTech ? orders.filter(o => o.technician_name === currentUser?.name) : orders;
+                return [...base].sort((a, b) => {
                     const aArch = isOrderArchived(a.status) ? 1 : 0;
                     const bArch = isOrderArchived(b.status) ? 1 : 0;
                     if (aArch !== bArch) return aArch - bArch;
@@ -402,7 +463,7 @@
                     }
                     return extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate);
                 });
-            }, [orders]);
+            }, [orders, isTech, currentUser]);
 
             const generateInvoiceLink = (orderId) => {
                 const appUrl = window.location.origin + window.location.pathname;
@@ -448,11 +509,12 @@
 
             const openEditOrder = (order) => {
                 setSelectedOrder(order);
-                setModalParts(order.order_parts && order.order_parts.length > 0 ? order.order_parts : []);
-                setOrderUnitInput(order.unit || '');
+                setOrderUnitGroups(groupOrderPartsByUnit(order));
+                setActiveUnitPickerGroupIdx(null);
+                setPartCatalogPickerTarget(null);
+                setPartCatalogPickerQuery('');
                 setEditOrderDate(order.date || getLocalDateString(new Date()));
                 setSplitOnDateChange(true);
-                setShowUnitPickerList(false);
                 setSaveSuccessBadge(false);
                 setShowOrderModal(true);
             };
@@ -460,13 +522,152 @@
             const openNewOrder = (presetDate = '') => {
                 const targetDate = presetDate || getLocalDateString(new Date());
                 setSelectedOrder(presetDate ? { __isNew: true, date: targetDate } : null);
-                setModalParts([{ name: 'Jasa Layanan Servis Kunjungan', price: 250000, warranty_months: 0, is_estimate: false, estimate_text: '' }]);
-                setOrderUnitInput('');
+                setOrderUnitGroups([{
+                    gid: `grp-new-${Date.now()}`,
+                    unitName: '',
+                    parts: [{
+                        id: null,
+                        name: 'Jasa Layanan Servis Kunjungan',
+                        price: 250000,
+                        warranty_months: 0,
+                        item_type: 'jasa',
+                        part_description: '',
+                        is_estimate: false,
+                        estimate_text: ''
+                    }]
+                }]);
+                setActiveUnitPickerGroupIdx(null);
+                setPartCatalogPickerTarget(null);
+                setPartCatalogPickerQuery('');
                 setEditOrderDate(targetDate);
                 setSplitOnDateChange(false);
-                setShowUnitPickerList(false);
                 setSaveSuccessBadge(false);
                 setShowOrderModal(true);
+            };
+
+            const addUnitGroup = () => {
+                setOrderUnitGroups(prev => [
+                    ...prev,
+                    {
+                        gid: `grp-${Date.now()}-${Math.random()}`,
+                        unitName: '',
+                        parts: [{
+                            id: null,
+                            name: '',
+                            price: 0,
+                            warranty_months: 0,
+                            item_type: 'sparepart',
+                            part_description: '',
+                            is_estimate: false,
+                            estimate_text: ''
+                        }]
+                    }
+                ]);
+            };
+
+            const removeUnitGroup = (groupIdx) => {
+                if (orderUnitGroups.length <= 1) {
+                    showToast('Minimal harus ada 1 blok alat.', 'error');
+                    return;
+                }
+                setOrderUnitGroups(prev => prev.filter((_, idx) => idx !== groupIdx));
+                setActiveUnitPickerGroupIdx(null);
+                setPartCatalogPickerTarget(null);
+            };
+
+            const updateUnitGroupName = (groupIdx, newName) => {
+                setOrderUnitGroups(prev => prev.map((g, idx) => idx === groupIdx ? { ...g, unitName: newName } : g));
+            };
+
+            const addPartToGroup = (groupIdx, itemType = 'sparepart') => {
+                setOrderUnitGroups(prev => prev.map((g, idx) => {
+                    if (idx !== groupIdx) return g;
+                    return {
+                        ...g,
+                        parts: [
+                            ...g.parts,
+                            {
+                                id: null,
+                                name: itemType === 'jasa' ? 'Jasa Servis / Perbaikan' : '',
+                                price: itemType === 'jasa' ? 250000 : 0,
+                                warranty_months: 0,
+                                item_type: itemType,
+                                part_description: '',
+                                is_estimate: false,
+                                estimate_text: ''
+                            }
+                        ]
+                    };
+                }));
+            };
+
+            const removePartFromGroup = (groupIdx, partIdx) => {
+                setOrderUnitGroups(prev => prev.map((g, idx) => {
+                    if (idx !== groupIdx) return g;
+                    return { ...g, parts: g.parts.filter((_, pi) => pi !== partIdx) };
+                }));
+            };
+
+            const updatePartInGroup = (groupIdx, partIdx, field, value) => {
+                setOrderUnitGroups(prev => prev.map((g, idx) => {
+                    if (idx !== groupIdx) return g;
+                    const updatedParts = g.parts.map((p, pi) => pi === partIdx ? { ...p, [field]: value } : p);
+                    return { ...g, parts: updatedParts };
+                }));
+            };
+
+            const applyCatalogPartToRow = (groupIdx, partIdx, unitNameFromCat, partName, latestPrice, techSpecs) => {
+                setOrderUnitGroups(prev => prev.map((g, idx) => {
+                    if (idx !== groupIdx) return g;
+                    const finalUnitName = (g.unitName || '').trim() ? g.unitName : unitNameFromCat;
+                    const updatedParts = g.parts.map((p, pi) => pi === partIdx ? {
+                        ...p,
+                        name: partName,
+                        price: latestPrice || 0,
+                        item_type: 'sparepart',
+                        part_description: techSpecs || p.part_description || ''
+                    } : p);
+                    return { ...g, unitName: finalUnitName, parts: updatedParts };
+                }));
+                setPartCatalogPickerTarget(null);
+                setPartCatalogPickerQuery('');
+            };
+
+            const buildOrderSummaryUnitString = (groups) => {
+                const uniqueNames = [];
+                const seen = new Set();
+                groups.forEach(g => {
+                    const clean = (g.unitName || '').trim();
+                    if (clean && !seen.has(normalizeKey(clean))) {
+                        seen.add(normalizeKey(clean));
+                        uniqueNames.push(clean);
+                    }
+                });
+                return uniqueNames.join(', ');
+            };
+
+            const flattenGroupsToPartsPayload = (orderId, groups) => {
+                const payload = [];
+                groups.forEach(g => {
+                    const cleanUnit = (g.unitName || '').trim();
+                    (g.parts || []).forEach(p => {
+                        if (!(p.name || '').trim()) return;
+                        const isNeg = Number(p.price) < 0 || (p.price ?? '').toString().trim().startsWith('-');
+                        const absPrice = parseCurrency(p.price);
+                        payload.push({
+                            order_id: orderId,
+                            unit_name: cleanUnit,
+                            name: p.name.trim(),
+                            price: isNeg ? -absPrice : absPrice,
+                            warranty_months: Number(p.warranty_months || 0),
+                            item_type: p.item_type === 'jasa' ? 'jasa' : 'sparepart',
+                            part_description: (p.part_description || '').trim(),
+                            is_estimate: Boolean(p.is_estimate),
+                            estimate_text: p.estimate_text || ''
+                        });
+                    });
+                });
+                return payload;
             };
 
             const handleOCR = async (e) => {
@@ -602,9 +803,12 @@
                     if (data && data.length > 0) {
                         const partsToInsert = data.map(d => ({
                             order_id: d.id,
+                            unit_name: (d.unit || '').trim(),
                             name: 'Jasa Layanan Servis Kunjungan',
                             price: 250000,
                             warranty_months: 0,
+                            item_type: 'jasa',
+                            part_description: '',
                             is_estimate: false,
                             estimate_text: ''
                         }));
@@ -631,34 +835,21 @@
                 e.preventDefault();
                 setIsSaving(true);
                 const formData = new FormData(e.target);
-                const status = formData.get('status');
-                const notes = formData.get('notes');
+                const status = formData.get('status') || selectedOrder.status;
+                const notes = formData.get('notes') ?? selectedOrder.notes ?? '';
                 const customer = formData.get('customer') ?? selectedOrder.customer;
                 const address = formData.get('address') ?? selectedOrder.address;
                 const phone = formData.get('phone') ?? selectedOrder.phone;
-                const date = editOrderDate || formData.get('date') || selectedOrder.date;
-                const technician_name = formData.get('technician') ?? selectedOrder.technician_name;
+                const date = isAdmin ? (editOrderDate || formData.get('date') || selectedOrder.date) : selectedOrder.date;
+                const technician_name = isAdmin ? (formData.get('technician') ?? selectedOrder.technician_name) : selectedOrder.technician_name;
                 const time_estimate = formData.get('time_estimate') ?? selectedOrder.time_estimate ?? '';
-                const unit = (orderUnitInput ?? formData.get('unit') ?? selectedOrder.unit ?? '').trim();
+                const unitSummary = buildOrderSummaryUnitString(orderUnitGroups) || selectedOrder.unit || '';
                 const issue = formData.get('issue') ?? selectedOrder.issue;
                 const maps_link = formData.get('maps_link') ?? selectedOrder.maps_link ?? '';
-                const vendor_name = formData.get('vendor_name') ?? selectedOrder.vendor_name ?? '';
-
-                const buildPartsPayload = (orderId) => modalParts.filter(p => (p.name || '').trim() !== '').map(p => {
-                    const isNeg = Number(p.price) < 0 || (p.price ?? '').toString().trim().startsWith('-');
-                    const absPrice = parseCurrency(p.price);
-                    return {
-                        order_id: orderId,
-                        name: p.name.trim(),
-                        price: isNeg ? -absPrice : absPrice,
-                        warranty_months: Number(p.warranty_months || 0),
-                        is_estimate: Boolean(p.is_estimate),
-                        estimate_text: p.estimate_text || ''
-                    };
-                });
+                const vendor_name = isAdmin ? (formData.get('vendor_name') ?? selectedOrder.vendor_name ?? '') : (selectedOrder.vendor_name ?? '');
 
                 try {
-                    const isDateChanged = Boolean(selectedOrder.date && date && date !== selectedOrder.date);
+                    const isDateChanged = Boolean(isAdmin && selectedOrder.date && date && date !== selectedOrder.date);
                     let targetOrderId = selectedOrder.id;
 
                     if (isDateChanged && splitOnDateChange) {
@@ -681,7 +872,7 @@
                                 phone,
                                 technician_name,
                                 time_estimate,
-                                unit,
+                                unit: unitSummary,
                                 issue,
                                 maps_link,
                                 vendor_name,
@@ -692,9 +883,10 @@
 
                         if (insertedData && insertedData[0]) {
                             targetOrderId = insertedData[0].id;
-                            const partsToInsert = buildPartsPayload(targetOrderId);
+                            const partsToInsert = flattenGroupsToPartsPayload(targetOrderId, orderUnitGroups);
                             if (partsToInsert.length > 0) {
-                                await supabase.from('order_parts').insert(partsToInsert);
+                                const { error: pInsErr } = await supabase.from('order_parts').insert(partsToInsert);
+                                if (pInsErr) throw pInsErr;
                             }
                             if (nextStatus === 'Lunas') {
                                 const totalAmount = partsToInsert.reduce((sum, p) => sum + (p.is_estimate ? 0 : p.price), 0);
@@ -713,14 +905,15 @@
                     } else {
                         const { error: updErr } = await supabase.from('orders').update({
                             status, notes, customer, address, phone, date,
-                            technician_name, time_estimate, unit, issue, maps_link, vendor_name
+                            technician_name, time_estimate, unit: unitSummary, issue, maps_link, vendor_name
                         }).eq('id', selectedOrder.id);
                         if (updErr) throw updErr;
 
                         await supabase.from('order_parts').delete().eq('order_id', selectedOrder.id);
-                        const partsToInsert = buildPartsPayload(selectedOrder.id);
+                        const partsToInsert = flattenGroupsToPartsPayload(selectedOrder.id, orderUnitGroups);
                         if (partsToInsert.length > 0) {
-                            await supabase.from('order_parts').insert(partsToInsert);
+                            const { error: pInsErr } = await supabase.from('order_parts').insert(partsToInsert);
+                            if (pInsErr) throw pInsErr;
                         }
 
                         if (status === 'Lunas' && selectedOrder.status !== 'Lunas') {
@@ -733,6 +926,7 @@
                                     amount: totalAmount,
                                     description: `Pelunasan Order: ${customer} (${selectedOrder.order_id_text})`
                                 }]);
+                                showToast(`Order Lunas & ${formatRupiah(totalAmount)} otomatis masuk Kas Berjalan!`);
                             }
                         }
                     }
@@ -747,8 +941,7 @@
                         const refreshed = ordRes.data.find(o => o.id === targetOrderId);
                         if (refreshed) {
                             setSelectedOrder(refreshed);
-                            setModalParts(refreshed.order_parts || []);
-                            setOrderUnitInput(refreshed.unit || '');
+                            setOrderUnitGroups(groupOrderPartsByUnit(refreshed));
                             setEditOrderDate(refreshed.date || getLocalDateString(new Date()));
                             setSplitOnDateChange(true);
                         }
@@ -758,7 +951,7 @@
                     setTimeout(() => setSaveSuccessBadge(false), 3000);
                 } catch (error) {
                     console.error("Gagal simpan:", error);
-                    showToast(`Gagal menyimpan: ${error?.message || 'Cek database'}`, 'error');
+                    showToast(`Gagal menyimpan: ${error?.message || 'Pastikan SQL terbaru sudah dijalankan di Supabase'}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -768,30 +961,65 @@
                 e.preventDefault();
                 setIsSaving(true);
                 const formData = new FormData(e.target);
+                const unitSummary = buildOrderSummaryUnitString(orderUnitGroups);
+                const status = formData.get('status') || 'Proses';
+                const orderCode = 'ORD-' + Math.floor(1000 + Math.random() * 9000);
                 const newOrder = {
                     date: editOrderDate || formData.get('date') || getLocalDateString(new Date()),
                     customer: formData.get('customer'),
                     phone: formData.get('phone') || '',
                     address: formData.get('address') || '',
-                    unit: (orderUnitInput || formData.get('unit') || '').trim(),
+                    unit: unitSummary,
                     issue: formData.get('issue') || '',
                     technician_name: formData.get('technician') || 'Belum Ditugaskan',
-                    status: formData.get('status') || 'Proses',
+                    status,
                     time_estimate: formData.get('time_estimate') || '',
                     maps_link: formData.get('maps_link') || '',
                     vendor_name: formData.get('vendor_name') || '',
                     notes: formData.get('notes') || '',
-                    order_id_text: 'ORD-' + Math.floor(1000 + Math.random() * 9000)
+                    order_id_text: orderCode
                 };
 
                 try {
                     const { data, error } = await supabase.from('orders').insert([newOrder]).select();
                     if (error) throw error;
                     if (data && data[0]) {
-                        const defaultPart = { order_id: data[0].id, name: 'Jasa Layanan Servis Kunjungan', price: 250000, warranty_months: 0, is_estimate: false, estimate_text: '' };
-                        await supabase.from('order_parts').insert([defaultPart]);
-                        const { data: ordData } = await supabase.from('orders').select('*, order_parts(*)').order('date', { ascending: false }).order('created_at', { ascending: false });
-                        if (ordData) setOrders(ordData);
+                        let partsToInsert = flattenGroupsToPartsPayload(data[0].id, orderUnitGroups);
+                        if (partsToInsert.length === 0) {
+                            partsToInsert = [{
+                                order_id: data[0].id,
+                                unit_name: unitSummary,
+                                name: 'Jasa Layanan Servis Kunjungan',
+                                price: 250000,
+                                warranty_months: 0,
+                                item_type: 'jasa',
+                                part_description: '',
+                                is_estimate: false,
+                                estimate_text: ''
+                            }];
+                        }
+                        const { error: pErr } = await supabase.from('order_parts').insert(partsToInsert);
+                        if (pErr) throw pErr;
+
+                        if (status === 'Lunas') {
+                            const totalAmount = partsToInsert.reduce((sum, p) => sum + (p.is_estimate ? 0 : p.price), 0);
+                            if (totalAmount > 0) {
+                                await supabase.from('transactions').insert([{
+                                    date: getLocalDateString(new Date()),
+                                    type: 'in',
+                                    category: 'Kas Berjalan',
+                                    amount: totalAmount,
+                                    description: `Pelunasan Order: ${newOrder.customer} (${orderCode})`
+                                }]);
+                            }
+                        }
+
+                        const [trxRes, ordRes] = await Promise.all([
+                            supabase.from('transactions').select('*').order('date', { ascending: false }).order('created_at', { ascending: false }),
+                            supabase.from('orders').select('*, order_parts(*)').order('date', { ascending: false }).order('created_at', { ascending: false })
+                        ]);
+                        if (trxRes.data) setTransactions(trxRes.data);
+                        if (ordRes.data) setOrders(ordRes.data);
                         setShowOrderModal(false);
                         showToast('Jadwal baru berhasil dibuat!');
                     }
@@ -819,11 +1047,11 @@
                 const nextIdx = (currentIdx + direction + navigableOrders.length) % navigableOrders.length;
                 const nextOrder = navigableOrders[nextIdx];
                 setSelectedOrder(nextOrder);
-                setModalParts(nextOrder.order_parts || []);
-                setOrderUnitInput(nextOrder.unit || '');
+                setOrderUnitGroups(groupOrderPartsByUnit(nextOrder));
+                setActiveUnitPickerGroupIdx(null);
+                setPartCatalogPickerTarget(null);
                 setEditOrderDate(nextOrder.date || getLocalDateString(new Date()));
                 setSplitOnDateChange(true);
-                setShowUnitPickerList(false);
                 setSaveSuccessBadge(false);
             };
 
@@ -868,6 +1096,51 @@
                     await supabase.from('transactions').delete().eq('id', id);
                     setTransactions(transactions.filter(t => t.id !== id));
                     showToast('Mutasi kas dihapus.');
+                }
+            };
+
+            const getModalCostTxDescription = (order, unitName, partName) => {
+                const uPart = (unitName || '').trim() ? ` [${unitName.trim()}]` : '';
+                return `Modal Part: ${partName}${uPart} - ${order.customer} (${order.order_id_text || order.id.substring(0, 6)})`;
+            };
+
+            const isModalCostRecorded = (order, unitName, partName) => {
+                if (!order || !partName) return false;
+                const expectedDesc = normalizeKey(getModalCostTxDescription(order, unitName, partName));
+                return transactions.some(t => t.type === 'out' && normalizeKey(t.description) === expectedDesc);
+            };
+
+            const handleRecordModalCostOut = async (order, unitName, partName, costPrice) => {
+                if (!costPrice || Number(costPrice) <= 0) {
+                    showToast('Harga modal belum tercatat di Data Sparepart.', 'error');
+                    return;
+                }
+                if (isModalCostRecorded(order, unitName, partName)) {
+                    showToast('Pengeluaran modal part ini sudah tercatat di Kas.', 'error');
+                    return;
+                }
+                if (!window.confirm(`Catat pengeluaran modal ${formatRupiah(costPrice)} untuk "${partName}" ke Kas Berjalan?`)) return;
+
+                setIsSaving(true);
+                try {
+                    const desc = getModalCostTxDescription(order, unitName, partName);
+                    const { error } = await supabase.from('transactions').insert([{
+                        date: getLocalDateString(new Date()),
+                        type: 'out',
+                        category: 'Kas Berjalan',
+                        amount: Number(costPrice),
+                        description: desc
+                    }]);
+                    if (error) throw error;
+
+                    const { data } = await supabase.from('transactions').select('*').order('date', { ascending: false }).order('created_at', { ascending: false });
+                    if (data) setTransactions(data);
+                    showToast(`Pengeluaran modal ${formatRupiah(costPrice)} dicatat di Kas Berjalan!`);
+                } catch (err) {
+                    console.error(err);
+                    showToast(`Gagal mencatat modal keluar: ${err?.message || ''}`, 'error');
+                } finally {
+                    setIsSaving(false);
                 }
             };
 
@@ -964,7 +1237,9 @@
                     unit_name: (formData.get('unit_name') || '').trim(),
                     part_name: (formData.get('part_name') || '').trim(),
                     price: parseCurrency(formData.get('price')),
-                    admin_notes: formData.get('admin_notes') || ''
+                    tech_specs: (formData.get('tech_specs') || '').trim(),
+                    cost_price: parseCurrency(formData.get('cost_price')),
+                    admin_notes: (formData.get('admin_notes') || '').trim()
                 };
 
                 try {
@@ -981,7 +1256,7 @@
                         if (data && data[0]) {
                             setSpareparts([data[0], ...spareparts]);
                         }
-                        showToast('Data sparepart & catatan admin tersimpan!');
+                        showToast('Data sparepart berhasil disimpan!');
                     }
                     setShowSparepartModal(false);
                     setEditingSparepart(null);
@@ -1027,6 +1302,17 @@
                     const matchingOrderIds = orders
                         .filter(o => renameTargetKeys.includes(getUnitKey(o.unit)))
                         .map(o => o.id);
+
+                    const matchingPartIds = [];
+                    orders.forEach(o => {
+                        (o.order_parts || []).forEach(p => {
+                            const effUnit = (p.unit_name || '').trim() || (o.unit || '').trim();
+                            if (p.id && renameTargetKeys.includes(getUnitKey(effUnit))) {
+                                matchingPartIds.push(p.id);
+                            }
+                        });
+                    });
+
                     const matchingSpIds = spareparts
                         .filter(sp => renameTargetKeys.includes(getUnitKey(sp.unit_name)))
                         .map(sp => sp.id);
@@ -1039,6 +1325,14 @@
                         if (ordErr) throw ordErr;
                     }
 
+                    if (matchingPartIds.length > 0) {
+                        const { error: partErr } = await supabase
+                            .from('order_parts')
+                            .update({ unit_name: cleanNewName })
+                            .in('id', matchingPartIds);
+                        if (partErr) throw partErr;
+                    }
+
                     if (matchingSpIds.length > 0) {
                         const { error: spErr } = await supabase
                             .from('spareparts')
@@ -1047,8 +1341,12 @@
                         if (spErr) throw spErr;
                     }
 
-                    setOrders(prev => prev.map(o => matchingOrderIds.includes(o.id) ? { ...o, unit: cleanNewName } : o));
-                    setSpareparts(prev => prev.map(sp => matchingSpIds.includes(sp.id) ? { ...sp, unit_name: cleanNewName } : sp));
+                    const [ordRes, spRes] = await Promise.all([
+                        supabase.from('orders').select('*, order_parts(*)').order('date', { ascending: false }).order('created_at', { ascending: false }),
+                        supabase.from('spareparts').select('*').order('created_at', { ascending: false })
+                    ]);
+                    if (ordRes.data) setOrders(ordRes.data);
+                    if (spRes.data) setSpareparts(spRes.data);
 
                     if (selectedSparepartUnit && renameTargetKeys.includes(selectedSparepartUnit)) {
                         setSelectedSparepartUnit(getUnitKey(cleanNewName));
@@ -1058,30 +1356,10 @@
                     setShowRenameUnitModal(false);
                     setRenameTargetKeys([]);
                     setRenameNewName('');
-                    showToast(`Berhasil disamakan ke "${cleanNewName}" (${matchingOrderIds.length} jadwal diperbarui)!`);
+                    showToast(`Berhasil disamakan ke "${cleanNewName}"!`);
                 } catch (err) {
                     console.error(err);
                     showToast(`Gagal mengubah nama alat: ${err?.message || 'Cek koneksi'}`, 'error');
-                } finally {
-                    setIsSaving(false);
-                }
-            };
-
-            const handleTechUpdateOrder = async (orderId, newStatus, newNotes) => {
-                setIsSaving(true);
-                try {
-                    const { error } = await supabase
-                        .from('orders')
-                        .update({ status: newStatus, notes: newNotes })
-                        .eq('id', orderId);
-                    if (error) throw error;
-
-                    setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: newStatus, notes: newNotes } : o));
-                    setTechExpandedOrderId(null);
-                    showToast(`Status tugas diperbarui ke "${newStatus}"!`);
-                } catch (err) {
-                    console.error(err);
-                    showToast(`Gagal update status: ${err?.message || 'Cek koneksi'}`, 'error');
                 } finally {
                     setIsSaving(false);
                 }
@@ -1109,7 +1387,8 @@
                     if (jadwalFilterVendor && o.vendor_name !== jadwalFilterVendor) return false;
                     if (jadwalSearch) {
                         const q = jadwalSearch.toLowerCase();
-                        const haystack = `${o.customer || ''} ${o.unit || ''} ${o.address || ''} ${o.issue || ''} ${o.order_id_text || ''} ${o.technician_name || ''}`.toLowerCase();
+                        const partUnits = (o.order_parts || []).map(p => p.unit_name || '').join(' ');
+                        const haystack = `${o.customer || ''} ${o.unit || ''} ${partUnits} ${o.address || ''} ${o.issue || ''} ${o.order_id_text || ''} ${o.technician_name || ''}`.toLowerCase();
                         if (!haystack.includes(q)) return false;
                     }
                     return true;
@@ -1240,15 +1519,17 @@
 
                 orders.forEach(order => {
                     const parts = order.order_parts || [];
-                    if (!(order.unit || '').trim() && parts.length === 0) return;
-                    const unitObj = ensureUnit(order.unit);
-                    unitObj.orderIds.add(order.id);
                     const orderDate = order.date || (order.created_at || '').substring(0, 10) || '';
-                    if (orderDate && (!unitObj.latestDate || orderDate > unitObj.latestDate)) {
-                        unitObj.latestDate = orderDate;
-                    }
+
                     parts.forEach((p, idx) => {
                         if (!(p.name || '').trim()) return;
+                        if (isPartJasa(p)) return;
+                        const effectiveUnit = (p.unit_name || '').trim() || (order.unit || '').trim();
+                        const unitObj = ensureUnit(effectiveUnit);
+                        unitObj.orderIds.add(order.id);
+                        if (orderDate && (!unitObj.latestDate || orderDate > unitObj.latestDate)) {
+                            unitObj.latestDate = orderDate;
+                        }
                         const partObj = ensurePart(unitObj, p.name);
                         partObj.history.push({
                             uid: `ord-${order.id}-${p.id || idx}`,
@@ -1259,6 +1540,7 @@
                             is_estimate: Boolean(p.is_estimate),
                             estimate_text: p.estimate_text || '',
                             warranty_months: Number(p.warranty_months || 0),
+                            part_description: (p.part_description || '').trim(),
                             customer: order.customer || '-',
                             status: order.status || '-',
                             order_id_text: order.order_id_text || '',
@@ -1285,6 +1567,8 @@
                         is_estimate: false,
                         estimate_text: '',
                         warranty_months: 0,
+                        part_description: (sp.tech_specs || '').trim(),
+                        cost_price: Number(sp.cost_price || 0),
                         admin_notes: sp.admin_notes || '',
                         manualRef: sp
                     });
@@ -1296,8 +1580,32 @@
                             .map(p => {
                                 p.history.sort((a, b) => (b.sortTime || '').localeCompare(a.sortTime || ''));
                                 const latest = p.history[0] || null;
-                                const latestManual = p.manualEntries.find(m => (m.admin_notes || '').trim() !== '') || p.manualEntries[0] || null;
-                                return { ...p, latest, latestManual };
+                                const latestManual = p.manualEntries[0] || null;
+                                const latestCostEntry = p.manualEntries.find(m => Number(m.cost_price || 0) > 0) || null;
+                                const specList = [];
+                                const specSeen = new Set();
+                                p.manualEntries.forEach(m => {
+                                    const s = (m.tech_specs || '').trim();
+                                    if (s && !specSeen.has(normalizeKey(s))) {
+                                        specSeen.add(normalizeKey(s));
+                                        specList.push(s);
+                                    }
+                                });
+                                p.history.forEach(h => {
+                                    const s = (h.part_description || '').trim();
+                                    if (s && !specSeen.has(normalizeKey(s))) {
+                                        specSeen.add(normalizeKey(s));
+                                        specList.push(s);
+                                    }
+                                });
+                                return {
+                                    ...p,
+                                    latest,
+                                    latestManual,
+                                    latestCostPrice: latestCostEntry ? Number(latestCostEntry.cost_price) : 0,
+                                    techSpecsList: specList,
+                                    primaryTechSpec: specList[0] || ''
+                                };
                             })
                             .sort((a, b) => ((b.latest?.sortTime) || '').localeCompare((a.latest?.sortTime) || ''));
 
@@ -1310,21 +1618,54 @@
                             totalHistoryCount: partsList.reduce((acc, p) => acc + p.history.length, 0)
                         };
                     })
+                    .filter(u => u.parts.length > 0)
                     .sort((a, b) => (b.latestDate || '').localeCompare(a.latestDate || '') || a.unitName.localeCompare(b.unitName));
             }, [orders, spareparts]);
 
             const knownUnitNames = useMemo(() => {
-                return unitSparepartCatalog
-                    .map(u => u.unitName)
-                    .filter(name => name && name !== 'Alat Lainnya (Tanpa Nama)')
-                    .sort((a, b) => a.localeCompare(b));
+                const map = {};
+                const register = (raw) => {
+                    const clean = (raw || '').trim();
+                    if (!clean || clean === 'Alat Lainnya (Tanpa Nama)') return;
+                    const k = normalizeKey(clean);
+                    if (!map[k]) map[k] = clean;
+                };
+                unitSparepartCatalog.forEach(u => register(u.unitName));
+                orders.forEach(o => {
+                    (o.order_parts || []).forEach(p => register(p.unit_name));
+                    if (o.unit && !o.unit.includes(',')) register(o.unit);
+                });
+                return Object.values(map).sort((a, b) => a.localeCompare(b));
+            }, [unitSparepartCatalog, orders]);
+
+            const flatCatalogParts = useMemo(() => {
+                const list = [];
+                unitSparepartCatalog.forEach(u => {
+                    u.parts.forEach(p => {
+                        list.push({
+                            uid: `${u.unitKey}::${p.partKey}`,
+                            unitKey: u.unitKey,
+                            unitName: u.unitName,
+                            partKey: p.partKey,
+                            partName: p.partName,
+                            latestPrice: p.latest ? Number(p.latest.price || 0) : 0,
+                            primaryTechSpec: p.primaryTechSpec || '',
+                            latestCostPrice: p.latestCostPrice || 0
+                        });
+                    });
+                });
+                return list;
             }, [unitSparepartCatalog]);
 
-            const filteredUnitPickerNames = useMemo(() => {
-                const q = (orderUnitInput || '').toLowerCase().trim();
-                if (!q) return knownUnitNames;
-                return knownUnitNames.filter(name => name.toLowerCase().includes(q));
-            }, [knownUnitNames, orderUnitInput]);
+            const findPartCatalogMeta = (unitName, partName) => {
+                const pKey = normalizeKey(partName);
+                if (!pKey) return null;
+                const uKey = getUnitKey(unitName);
+                const exact = flatCatalogParts.find(item => item.unitKey === uKey && item.partKey === pKey);
+                if (exact && exact.latestCostPrice > 0) return exact;
+                const fallbackCost = flatCatalogParts.find(item => item.partKey === pKey && item.latestCostPrice > 0);
+                return exact || fallbackCost || flatCatalogParts.find(item => item.partKey === pKey) || null;
+            };
 
             const filteredUnitCatalog = useMemo(() => {
                 const q = sparepartSearch.toLowerCase().trim();
@@ -1333,6 +1674,7 @@
                     u.unitName.toLowerCase().includes(q) ||
                     u.parts.some(p =>
                         p.partName.toLowerCase().includes(q) ||
+                        p.techSpecsList.some(s => s.toLowerCase().includes(q)) ||
                         (isAdmin && p.manualEntries.some(m => (m.admin_notes || '').toLowerCase().includes(q)))
                     )
                 );
@@ -1366,6 +1708,7 @@
                 const waClientInvoiceUrl = buildClientInvoiceWaUrl(o);
                 const todayStr = getLocalDateString(new Date());
                 const isOverdue = isOrderActive(o.status) && (o.date || '') < todayStr;
+                const unitCount = groupOrderPartsByUnit(o).filter(g => (g.unitName || '').trim() !== '').length;
 
                 return (
                     <div
@@ -1388,6 +1731,11 @@
                                     {isOverdue && (
                                         <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-rose-600 text-white uppercase">
                                             Terlewat
+                                        </span>
+                                    )}
+                                    {unitCount > 1 && (
+                                        <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold bg-indigo-100 text-indigo-700 border border-indigo-200">
+                                            {unitCount} Alat
                                         </span>
                                     )}
                                 </div>
@@ -1453,6 +1801,7 @@
                         if (!qDetail) return true;
                         return (
                             p.partName.toLowerCase().includes(qDetail) ||
+                            p.techSpecsList.some(s => s.toLowerCase().includes(qDetail)) ||
                             (canAdminEdit && p.manualEntries.some(m => (m.admin_notes || '').toLowerCase().includes(qDetail))) ||
                             (canAdminEdit && p.history.some(h => (h.customer || '').toLowerCase().includes(qDetail)))
                         );
@@ -1480,7 +1829,7 @@
                                         <button
                                             type="button"
                                             onClick={() => {
-                                                setEditingSparepart({ unit_name: activeUnitGroup.unitName, part_name: '', price: '', admin_notes: '' });
+                                                setEditingSparepart({ unit_name: activeUnitGroup.unitName, part_name: '', price: '', tech_specs: '', cost_price: '', admin_notes: '' });
                                                 setShowSparepartModal(true);
                                             }}
                                             className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
@@ -1492,10 +1841,10 @@
                             </div>
 
                             <div className="bg-gradient-to-r from-red-700 to-red-800 text-white rounded-2xl p-5 shadow-md">
-                                <p className="text-[11px] font-bold uppercase tracking-wider text-red-200">DATA SPAREPART KHUSUS ALAT</p>
+                                <p className="text-[11px] font-bold uppercase tracking-wider text-red-200">DATA SPAREPART KHUSUS ALAT (NON-JASA)</p>
                                 <h2 className="text-xl sm:text-2xl font-black mt-0.5">{activeUnitGroup.unitName}</h2>
                                 <p className="text-xs text-red-100 mt-1">
-                                    {activeUnitGroup.parts.length} jenis part/jasa • {activeUnitGroup.totalHistoryCount} riwayat • {activeUnitGroup.orderCount} jadwal terkait
+                                    {activeUnitGroup.parts.length} jenis sparepart • {activeUnitGroup.totalHistoryCount} riwayat • {activeUnitGroup.orderCount} jadwal terkait
                                     {activeUnitGroup.latestDate ? ` • Update terakhir: ${activeUnitGroup.latestDate}` : ''}
                                 </p>
                             </div>
@@ -1508,7 +1857,7 @@
                                         value={unitDetailSearch}
                                         onChange={(e) => setUnitDetailSearch(e.target.value)}
                                         autoComplete="off"
-                                        placeholder={`Cari sparepart di dalam ${activeUnitGroup.unitName}...`}
+                                        placeholder={`Cari sparepart atau kode/ukuran di ${activeUnitGroup.unitName}...`}
                                         className="w-full pl-9 pr-4 py-2.5 text-sm rounded-xl border border-slate-200 focus:border-red-500 outline-none"
                                     />
                                 </div>
@@ -1522,7 +1871,7 @@
                                 <div className="space-y-4">
                                     {visibleParts.map(partGroup => {
                                         const latest = partGroup.latest;
-                                        const manualWithNote = partGroup.manualEntries.filter(m => (m.admin_notes || '').trim() !== '');
+                                        const manualAdminEntries = partGroup.manualEntries.filter(m => (m.admin_notes || '').trim() !== '' || Number(m.cost_price || 0) > 0);
                                         const priceLabel = (item) => item?.is_estimate ? (item.estimate_text || 'Estimasi') : formatRupiah(item?.price || 0);
 
                                         return (
@@ -1552,16 +1901,63 @@
                                                     </div>
                                                 </div>
 
+                                                <div className="px-4 sm:px-5 py-3 bg-blue-50/60 border-b border-blue-100">
+                                                    <div className="flex flex-wrap justify-between items-start gap-2">
+                                                        <div className="text-xs text-blue-950 flex-1">
+                                                            <p className="font-bold text-[10px] uppercase tracking-wider text-blue-700 mb-0.5">
+                                                                <i className="fas fa-wrench mr-1"></i>Spek / Deskripsi Part (Internal Tim — Admin & Teknisi)
+                                                            </p>
+                                                            {partGroup.techSpecsList.length > 0 ? (
+                                                                <div className="space-y-1">
+                                                                    {partGroup.techSpecsList.map((spec, sIdx) => (
+                                                                        <p key={sIdx} className="whitespace-pre-line font-medium">{spec}</p>
+                                                                    ))}
+                                                                </div>
+                                                            ) : (
+                                                                <p className="text-[11px] text-blue-700/70 italic">Belum ada catatan kode part / ukuran / merek.</p>
+                                                            )}
+                                                        </div>
+                                                        {canAdminEdit && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setEditingSparepart(
+                                                                        partGroup.latestManual
+                                                                            ? partGroup.latestManual
+                                                                            : {
+                                                                                unit_name: activeUnitGroup.unitName,
+                                                                                part_name: partGroup.partName,
+                                                                                price: latest ? latest.price : 0,
+                                                                                tech_specs: partGroup.primaryTechSpec || '',
+                                                                                cost_price: '',
+                                                                                admin_notes: ''
+                                                                            }
+                                                                    );
+                                                                    setShowSparepartModal(true);
+                                                                }}
+                                                                className="px-2.5 py-1 rounded-lg bg-white border border-blue-300 text-blue-800 text-[11px] font-bold hover:bg-blue-100 shrink-0"
+                                                            >
+                                                                <i className="fas fa-edit mr-1"></i>Edit Spek & Modal
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                </div>
+
                                                 {canAdminEdit && (
                                                     <div className="px-4 sm:px-5 py-3 bg-amber-50/70 border-b border-amber-100 flex flex-col gap-2">
-                                                        {manualWithNote.length > 0 ? (
-                                                            manualWithNote.map(m => (
+                                                        {manualAdminEntries.length > 0 ? (
+                                                            manualAdminEntries.map(m => (
                                                                 <div key={m.id} className="flex justify-between items-start gap-2">
                                                                     <div className="text-xs text-amber-950">
                                                                         <p className="font-bold text-[10px] uppercase tracking-wider text-amber-700 mb-0.5">
-                                                                            <i className="fas fa-lock mr-1"></i>Deskripsi Khusus Admin (Tersembunyi dari Teknisi)
+                                                                            <i className="fas fa-lock mr-1"></i>Modal & Catatan Khusus Admin (Tersembunyi dari Teknisi)
                                                                         </p>
-                                                                        <p className="whitespace-pre-line">{m.admin_notes}</p>
+                                                                        {Number(m.cost_price || 0) > 0 && (
+                                                                            <p className="font-extrabold text-amber-900 mb-0.5">
+                                                                                Harga Modal: {formatRupiah(m.cost_price)}
+                                                                            </p>
+                                                                        )}
+                                                                        {m.admin_notes && <p className="whitespace-pre-line">{m.admin_notes}</p>}
                                                                     </div>
                                                                     <div className="flex gap-1.5 shrink-0">
                                                                         <button
@@ -1584,7 +1980,7 @@
                                                         ) : (
                                                             <div className="flex flex-wrap justify-between items-center gap-2">
                                                                 <p className="text-[11px] text-amber-800">
-                                                                    <i className="fas fa-lock mr-1"></i>Belum ada deskripsi khusus Admin untuk part ini.
+                                                                    <i className="fas fa-lock mr-1"></i>Harga modal & catatan supplier Admin belum diisi.
                                                                 </p>
                                                                 <button
                                                                     type="button"
@@ -1596,6 +1992,8 @@
                                                                                     unit_name: activeUnitGroup.unitName,
                                                                                     part_name: partGroup.partName,
                                                                                     price: latest ? latest.price : 0,
+                                                                                    tech_specs: partGroup.primaryTechSpec || '',
+                                                                                    cost_price: '',
                                                                                     admin_notes: ''
                                                                                 }
                                                                         );
@@ -1603,7 +2001,7 @@
                                                                     }}
                                                                     className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold"
                                                                 >
-                                                                    + Tambah Deskripsi Admin
+                                                                    + Catat Modal & Info Admin
                                                                 </button>
                                                             </div>
                                                         )}
@@ -1640,6 +2038,11 @@
                                                                                 </span>
                                                                             )}
                                                                         </div>
+                                                                        {h.part_description && (
+                                                                            <p className="text-[11px] text-blue-800 font-medium">
+                                                                                <i className="fas fa-tag mr-1 text-[10px]"></i>{h.part_description}
+                                                                            </p>
+                                                                        )}
                                                                         {canAdminEdit && (
                                                                             <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-500">
                                                                                 {h.source === 'order' ? (
@@ -1696,7 +2099,7 @@
                             <div>
                                 <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900">Data Sparepart per Alat</h2>
                                 <p className="text-xs text-slate-500">
-                                    Otomatis tercatat dari penjadwalan. {canAdminEdit ? 'Centang beberapa alat yang beda ejaan untuk digabung & disamakan otomatis ke semua jadwal.' : 'Pilih 1 alat untuk lihat daftar part & harga terbaru.'}
+                                    Hanya menampilkan komponen sparepart (biaya jasa tidak dimasukkan). {canAdminEdit ? 'Centang beberapa alat yang beda ejaan untuk digabung serentak.' : 'Pilih 1 alat untuk cek harga terbaru & spek kode/ukuran.'}
                                 </p>
                             </div>
                             {canAdminEdit && (
@@ -1720,7 +2123,7 @@
                                         <p className="text-xs sm:text-sm font-extrabold">
                                             {selectedUnitKeys.length === 1 ? '1 jenis alat dipilih' : `${selectedUnitKeys.length} jenis alat dipilih untuk digabung`}
                                         </p>
-                                        <p className="text-[11px] text-slate-300">Perubahan nama akan otomatis diterapkan ke semua jadwal terkait.</p>
+                                        <p className="text-[11px] text-slate-300">Perubahan nama otomatis sinkron ke semua jadwal & sparepart terkait.</p>
                                     </div>
                                 </div>
                                 <div className="flex items-center gap-2">
@@ -1751,7 +2154,7 @@
                                     value={sparepartSearch}
                                     onChange={(e) => setSparepartSearch(e.target.value)}
                                     autoComplete="off"
-                                    placeholder="Cari nama alat (mis: Kettler, Twen) atau nama sparepart..."
+                                    placeholder="Cari nama alat (mis: Kettler, Twen), nama part, atau ukuran/kode..."
                                     className="w-full pl-9 pr-4 py-2.5 text-sm rounded-xl border border-slate-200 focus:border-red-500 outline-none"
                                 />
                             </div>
@@ -1759,7 +2162,7 @@
 
                         {filteredUnitCatalog.length === 0 ? (
                             <div className="bg-white rounded-2xl p-10 text-center border border-slate-200 text-slate-400 text-sm">
-                                Belum ada data alat & sparepart yang tercatat.
+                                Belum ada data sparepart yang tercatat.
                             </div>
                         ) : (
                             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -1842,6 +2245,532 @@
                 );
             };
 
+            const isEditingExistingOrder = Boolean(selectedOrder && !selectedOrder.__isNew);
+            const hasOrderDateChanged = Boolean(isAdmin && isEditingExistingOrder && selectedOrder.date && editOrderDate && editOrderDate !== selectedOrder.date);
+
+            const renderOrderModal = () => {
+                if (!showOrderModal) return null;
+                const grandTotal = orderUnitGroups.reduce((sum, g) => {
+                    return sum + (g.parts || []).reduce((pSum, p) => {
+                        if (p.is_estimate) return pSum;
+                        const isNeg = (p.price ?? '').toString().trim().startsWith('-');
+                        return pSum + parseCurrency(p.price) * (isNeg ? -1 : 1);
+                    }, 0);
+                }, 0);
+
+                return (
+                    <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto">
+                        <div className="bg-white w-full max-w-3xl rounded-2xl shadow-2xl overflow-hidden my-auto max-h-[94vh] flex flex-col">
+                            <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center gap-2 shrink-0">
+                                <div>
+                                    <h3 className="font-extrabold text-sm sm:text-base">
+                                        {isEditingExistingOrder ? `${isTech ? 'Update Tugas Lapangan' : 'Edit Order'} (${selectedOrder.order_id_text || ''})` : 'Tambah Jadwal Baru'}
+                                    </h3>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                    {isEditingExistingOrder && navigableOrders.length > 1 && (
+                                        <>
+                                            <button type="button" onClick={() => handleNavigateOrder(-1)} title="Jadwal Sebelumnya" className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 flex items-center justify-center text-xs">
+                                                <i className="fas fa-chevron-left"></i>
+                                            </button>
+                                            <button type="button" onClick={() => handleNavigateOrder(1)} title="Jadwal Berikutnya" className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 flex items-center justify-center text-xs">
+                                                <i className="fas fa-chevron-right"></i>
+                                            </button>
+                                        </>
+                                    )}
+                                    <button type="button" onClick={() => setShowOrderModal(false)} className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-red-600 flex items-center justify-center text-xs ml-1">
+                                        <i className="fas fa-times"></i>
+                                    </button>
+                                </div>
+                            </div>
+
+                            <form
+                                key={isEditingExistingOrder ? selectedOrder.id : 'new-order-form'}
+                                onSubmit={isEditingExistingOrder ? handleSaveUpdateOrder : handleCreateOrder}
+                                autoComplete="off"
+                                className="p-4 sm:p-5 overflow-y-auto space-y-4 text-xs sm:text-sm"
+                            >
+                                {isTech && isEditingExistingOrder && (
+                                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1 text-xs">
+                                        <div className="flex justify-between items-start gap-2">
+                                            <p className="font-black text-slate-900 text-sm">{selectedOrder.customer}</p>
+                                            <span className="text-[11px] font-bold text-slate-500">{selectedOrder.date} {selectedOrder.time_estimate ? `• ${selectedOrder.time_estimate}` : ''}</span>
+                                        </div>
+                                        <p className="text-slate-600">{selectedOrder.address || '-'}</p>
+                                        <div className="flex flex-wrap gap-2 pt-1.5">
+                                            {selectedOrder.maps_link && (
+                                                <a href={selectedOrder.maps_link} target="_blank" rel="noreferrer" className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 font-bold text-[11px]">
+                                                    <i className="fas fa-map-marker-alt mr-1"></i>Buka Maps
+                                                </a>
+                                            )}
+                                            {selectedOrder.phone && (
+                                                <a href={`https://wa.me/${getCleanPhone(selectedOrder.phone)}`} target="_blank" rel="noreferrer" className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold text-[11px]">
+                                                    <i className="fab fa-whatsapp mr-1"></i>WA Klien
+                                                </a>
+                                            )}
+                                            <a href={generateInvoiceLink(selectedOrder.id)} target="_blank" rel="noreferrer" className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 border border-red-200 font-bold text-[11px]">
+                                                <i className="fas fa-file-invoice mr-1"></i>Lihat Invoice
+                                            </a>
+                                        </div>
+                                    </div>
+                                )}
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div className={isTech ? 'sm:col-span-2' : ''}>
+                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Status Order</label>
+                                        <select name="status" defaultValue={selectedOrder?.status || 'Proses'} onChange={(e) => e.target.blur()} className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-bold outline-none bg-white">
+                                            {ALL_ORDER_STATUSES.map(st => (
+                                                <option key={st} value={st}>{st}</option>
+                                            ))}
+                                        </select>
+                                        <p className="text-[10px] text-slate-400 mt-1">Ubah ke <strong>Lunas</strong> akan otomatis mencatat total tagihan ke Kas Berjalan.</p>
+                                    </div>
+
+                                    {isAdmin && (
+                                        <>
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Teknisi Bertugas</label>
+                                                <select name="technician" defaultValue={selectedOrder?.technician_name || 'Belum Ditugaskan'} onChange={(e) => e.target.blur()} className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-semibold outline-none bg-white">
+                                                    <option value="Belum Ditugaskan">Belum Ditugaskan</option>
+                                                    {technicians.map(t => <option key={t.id} value={t.name}>{t.name}</option>)}
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Tanggal Kunjungan</label>
+                                                <input
+                                                    type="date"
+                                                    name="date"
+                                                    required
+                                                    value={editOrderDate}
+                                                    onChange={(e) => setEditOrderDate(e.target.value)}
+                                                    className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Estimasi Jam</label>
+                                                <input type="text" name="time_estimate" autoComplete="off" defaultValue={selectedOrder?.time_estimate || ''} placeholder="Contoh: 10:00 - 12:00" className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
+                                            </div>
+
+                                            {hasOrderDateChanged && (
+                                                <div className="sm:col-span-2 bg-amber-50 border border-amber-300 rounded-xl p-3 space-y-1.5 fade-in">
+                                                    <label className="flex items-start gap-2.5 cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={splitOnDateChange}
+                                                            onChange={(e) => setSplitOnDateChange(e.target.checked)}
+                                                            className="mt-0.5 w-4 h-4 accent-red-600 shrink-0"
+                                                        />
+                                                        <div className="text-xs text-amber-950">
+                                                            <p className="font-extrabold">
+                                                                Simpan tanggal awal ({selectedOrder.date}) jadi abu-abu & buat Invoice baru untuk {editOrderDate}
+                                                            </p>
+                                                            <p className="text-[11px] text-amber-800 mt-0.5">
+                                                                Jadwal awal tetap tampil abu-abu di tanggal {selectedOrder.date} dengan link Invoice lamanya, dan tanggal {editOrderDate} mendapat jadwal + link Invoice baru tersendiri.
+                                                            </p>
+                                                        </div>
+                                                    </label>
+                                                </div>
+                                            )}
+
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Klien / PIC</label>
+                                                <input type="text" name="customer" required autoComplete="off" defaultValue={selectedOrder?.customer || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">No. HP / WhatsApp</label>
+                                                <input type="text" name="phone" autoComplete="off" defaultValue={selectedOrder?.phone || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
+                                            </div>
+                                            <div className="sm:col-span-2">
+                                                <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Vendor (Opsional)</label>
+                                                <select name="vendor_name" defaultValue={selectedOrder?.vendor_name || ''} onChange={(e) => e.target.blur()} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none bg-white">
+                                                    <option value="">Bukan Vendor / Rumahan</option>
+                                                    {vendors.map(v => <option key={v.id} value={v.name}>{v.name}</option>)}
+                                                </select>
+                                            </div>
+                                        </>
+                                    )}
+                                </div>
+
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Kendala / Keluhan</label>
+                                    <input type="text" name="issue" autoComplete="off" defaultValue={selectedOrder?.issue || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
+                                </div>
+
+                                {isAdmin && (
+                                    <>
+                                        <div>
+                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Alamat Lengkap</label>
+                                            <textarea name="address" rows="2" autoComplete="off" defaultValue={selectedOrder?.address || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"></textarea>
+                                        </div>
+                                        <div>
+                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Link Google Maps</label>
+                                            <input type="text" name="maps_link" autoComplete="off" defaultValue={selectedOrder?.maps_link || ''} placeholder="https://maps.app.goo.gl/..." className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
+                                        </div>
+                                    </>
+                                )}
+
+                                <div>
+                                    <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Catatan Internal / Laporan Lapangan</label>
+                                    <textarea name="notes" rows="2" autoComplete="off" defaultValue={selectedOrder?.notes || ''} placeholder="Catatan teknisi atau info internal..." className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"></textarea>
+                                </div>
+
+                                <div className="border-t-2 border-slate-200 pt-4 space-y-3">
+                                    <div className="flex flex-wrap justify-between items-center gap-2">
+                                        <div>
+                                            <h4 className="text-xs sm:text-sm font-black uppercase text-slate-800">
+                                                <i className="fas fa-dumbbell mr-1.5 text-red-600"></i>Daftar Alat & Rincian Sparepart / Jasa
+                                            </h4>
+                                            <p className="text-[11px] text-slate-400">
+                                                Pisahkan per alat jika ada lebih dari 1 unit. Baris bertanda <strong>Jasa</strong> tidak masuk ke Data Sparepart.
+                                            </p>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={addUnitGroup}
+                                            className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                                        >
+                                            <i className="fas fa-plus"></i> Tambah Alat
+                                        </button>
+                                    </div>
+
+                                    {orderUnitGroups.map((group, gIdx) => {
+                                        const unitQuery = (group.unitName || '').toLowerCase().trim();
+                                        const matchedUnits = unitQuery
+                                            ? knownUnitNames.filter(u => u.toLowerCase().includes(unitQuery))
+                                            : knownUnitNames;
+
+                                        return (
+                                            <div key={group.gid} className="rounded-2xl border-2 border-slate-200 bg-slate-50/70 p-3 sm:p-4 space-y-3">
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <span className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[10px] font-black uppercase">
+                                                        Alat #{gIdx + 1}
+                                                    </span>
+                                                    <div className="flex items-center gap-2">
+                                                        {knownUnitNames.length > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setActiveUnitPickerGroupIdx(activeUnitPickerGroupIdx === gIdx ? null : gIdx)}
+                                                                className="text-[11px] font-bold text-red-600 hover:text-red-700"
+                                                            >
+                                                                <i className={`fas ${activeUnitPickerGroupIdx === gIdx ? 'fa-chevron-up' : 'fa-list-ul'} mr-1`}></i>
+                                                                {activeUnitPickerGroupIdx === gIdx ? 'Tutup Daftar Alat' : 'Pilih dari Alat Tersedia'}
+                                                            </button>
+                                                        )}
+                                                        {orderUnitGroups.length > 1 && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => removeUnitGroup(gIdx)}
+                                                                className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 text-[11px] font-bold border border-rose-200"
+                                                            >
+                                                                <i className="fas fa-trash mr-1"></i>Hapus Alat
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                </div>
+
+                                                <div>
+                                                    <input
+                                                        type="text"
+                                                        autoComplete="off"
+                                                        value={group.unitName || ''}
+                                                        onChange={(e) => updateUnitGroupName(gIdx, e.target.value)}
+                                                        placeholder={`Nama Alat #${gIdx + 1} (misal: Treadmill Kettler Pacer / Sepeda Statis)`}
+                                                        className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white focus:border-red-500 text-xs sm:text-sm font-bold outline-none"
+                                                    />
+                                                    {activeUnitPickerGroupIdx === gIdx && knownUnitNames.length > 0 && (
+                                                        <div className="mt-2 p-2.5 rounded-xl bg-white border border-slate-200 max-h-36 overflow-y-auto">
+                                                            <p className="text-[10px] font-bold uppercase text-slate-400 mb-1.5">Ketuk nama alat yang sudah ada:</p>
+                                                            {matchedUnits.length === 0 ? (
+                                                                <p className="text-[11px] text-slate-400 italic">Tidak ada yang cocok — akan tersimpan sebagai alat baru.</p>
+                                                            ) : (
+                                                                <div className="flex flex-wrap gap-1.5">
+                                                                    {matchedUnits.map((uName, uIdx) => (
+                                                                        <button
+                                                                            key={uIdx}
+                                                                            type="button"
+                                                                            onClick={() => { updateUnitGroupName(gIdx, uName); setActiveUnitPickerGroupIdx(null); }}
+                                                                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                                                                                normalizeKey(group.unitName) === normalizeKey(uName)
+                                                                                    ? 'bg-red-600 text-white border-red-600'
+                                                                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-red-400 hover:text-red-700'
+                                                                            }`}
+                                                                        >
+                                                                            {uName}
+                                                                        </button>
+                                                                    ))}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                </div>
+
+                                                <div className="space-y-2.5">
+                                                    {(group.parts || []).map((part, pIdx) => {
+                                                        const isJasaRow = part.item_type === 'jasa';
+                                                        const isCatalogOpen = partCatalogPickerTarget && partCatalogPickerTarget.gIdx === gIdx && partCatalogPickerTarget.pIdx === pIdx;
+                                                        const catMeta = !isJasaRow ? findPartCatalogMeta(group.unitName, part.name) : null;
+                                                        const recordedCost = !isJasaRow && isEditingExistingOrder ? isModalCostRecorded(selectedOrder, group.unitName, part.name) : false;
+
+                                                        const catalogMatches = isCatalogOpen ? flatCatalogParts.filter(item => {
+                                                            const q = (partCatalogPickerQuery || '').toLowerCase().trim();
+                                                            const uKeyGroup = normalizeKey(group.unitName);
+                                                            if (q) {
+                                                                return item.partName.toLowerCase().includes(q) || item.unitName.toLowerCase().includes(q) || item.primaryTechSpec.toLowerCase().includes(q);
+                                                            }
+                                                            if (uKeyGroup) {
+                                                                const sameUnit = flatCatalogParts.filter(x => x.unitKey === uKeyGroup);
+                                                                if (sameUnit.length > 0) return item.unitKey === uKeyGroup;
+                                                            }
+                                                            return true;
+                                                        }).slice(0, 20) : [];
+
+                                                        return (
+                                                            <div key={pIdx} className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs space-y-2">
+                                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                                    <div className="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200">
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => updatePartInGroup(gIdx, pIdx, 'item_type', 'sparepart')}
+                                                                            className={`px-2.5 py-1 rounded-md text-[10px] font-extrabold transition ${!isJasaRow ? 'bg-red-600 text-white shadow-xs' : 'text-slate-500'}`}
+                                                                        >
+                                                                            Sparepart
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => updatePartInGroup(gIdx, pIdx, 'item_type', 'jasa')}
+                                                                            className={`px-2.5 py-1 rounded-md text-[10px] font-extrabold transition ${isJasaRow ? 'bg-slate-800 text-white shadow-xs' : 'text-slate-500'}`}
+                                                                        >
+                                                                            Jasa (Non-Part)
+                                                                        </button>
+                                                                    </div>
+
+                                                                    <div className="flex items-center gap-1.5">
+                                                                        {!isJasaRow && flatCatalogParts.length > 0 && (
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => {
+                                                                                    if (isCatalogOpen) {
+                                                                                        setPartCatalogPickerTarget(null);
+                                                                                    } else {
+                                                                                        setPartCatalogPickerTarget({ gIdx, pIdx });
+                                                                                        setPartCatalogPickerQuery('');
+                                                                                    }
+                                                                                }}
+                                                                                className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 text-[10px] font-bold"
+                                                                            >
+                                                                                <i className="fas fa-book-open mr-1"></i>{isCatalogOpen ? 'Tutup Katalog' : 'Ambil dari Data Sparepart'}
+                                                                            </button>
+                                                                        )}
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => removePartFromGroup(gIdx, pIdx)}
+                                                                            className="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 flex items-center justify-center"
+                                                                        >
+                                                                            <i className="fas fa-trash text-[11px]"></i>
+                                                                        </button>
+                                                                    </div>
+                                                                </div>
+
+                                                                {isCatalogOpen && (
+                                                                    <div className="p-2.5 rounded-xl bg-blue-50/70 border border-blue-200 space-y-2 fade-in">
+                                                                        <input
+                                                                            type="text"
+                                                                            value={partCatalogPickerQuery}
+                                                                            onChange={(e) => setPartCatalogPickerQuery(e.target.value)}
+                                                                            autoComplete="off"
+                                                                            placeholder="Cari sparepart / ukuran / alat di katalog..."
+                                                                            className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs outline-none"
+                                                                        />
+                                                                        <div className="max-h-36 overflow-y-auto space-y-1">
+                                                                            {catalogMatches.length === 0 ? (
+                                                                                <p className="text-[11px] text-slate-400 italic text-center py-2">Tidak ditemukan di katalog.</p>
+                                                                            ) : catalogMatches.map(item => (
+                                                                                <button
+                                                                                    key={item.uid}
+                                                                                    type="button"
+                                                                                    onClick={() => applyCatalogPartToRow(gIdx, pIdx, item.unitName, item.partName, item.latestPrice, item.primaryTechSpec)}
+                                                                                    className="w-full text-left p-2 rounded-lg bg-white hover:bg-blue-100/70 border border-blue-100 flex justify-between items-center gap-2 transition"
+                                                                                >
+                                                                                    <div className="min-w-0">
+                                                                                        <p className="font-bold text-slate-800 text-xs truncate">{item.partName}</p>
+                                                                                        <p className="text-[10px] text-slate-500 truncate">
+                                                                                            {item.unitName}{item.primaryTechSpec ? ` • ${item.primaryTechSpec}` : ''}
+                                                                                        </p>
+                                                                                    </div>
+                                                                                    <span className="font-black text-red-700 text-xs shrink-0">{formatRupiah(item.latestPrice)}</span>
+                                                                                </button>
+                                                                            ))}
+                                                                        </div>
+                                                                    </div>
+                                                                )}
+
+                                                                <div className="grid grid-cols-12 gap-2">
+                                                                    <input
+                                                                        type="text"
+                                                                        autoComplete="off"
+                                                                        value={part.name || ''}
+                                                                        onChange={(e) => updatePartInGroup(gIdx, pIdx, 'name', e.target.value)}
+                                                                        placeholder={isJasaRow ? 'Nama Jasa (mis: Jasa Servis / Pasang)' : 'Nama Sparepart (mis: V-Belt / Inverter)'}
+                                                                        className="col-span-12 sm:col-span-6 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white outline-none font-semibold"
+                                                                    />
+                                                                    <input
+                                                                        type="text"
+                                                                        autoComplete="off"
+                                                                        value={part.price ?? ''}
+                                                                        onChange={(e) => updatePartInGroup(gIdx, pIdx, 'price', e.target.value)}
+                                                                        placeholder="Harga (Rp)"
+                                                                        className="col-span-7 sm:col-span-4 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white outline-none font-bold"
+                                                                    />
+                                                                    <input
+                                                                        type="number"
+                                                                        autoComplete="off"
+                                                                        value={part.warranty_months ?? 0}
+                                                                        onChange={(e) => updatePartInGroup(gIdx, pIdx, 'warranty_months', e.target.value)}
+                                                                        placeholder="Grs (bln)"
+                                                                        title="Garansi (Bulan)"
+                                                                        className="col-span-5 sm:col-span-2 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white outline-none"
+                                                                    />
+                                                                </div>
+
+                                                                {!isJasaRow && (
+                                                                    <div className="space-y-1.5">
+                                                                        <input
+                                                                            type="text"
+                                                                            autoComplete="off"
+                                                                            value={part.part_description || ''}
+                                                                            onChange={(e) => updatePartInGroup(gIdx, pIdx, 'part_description', e.target.value)}
+                                                                            placeholder="Spek / Deskripsi Part (kode, ukuran, merek — internal Admin & Teknisi, tidak tampil di Invoice)"
+                                                                            className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50/40 focus:bg-white text-[11px] text-blue-950 outline-none"
+                                                                        />
+
+                                                                        {isAdmin && isEditingExistingOrder && (part.name || '').trim() !== '' && (
+                                                                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                                                                {catMeta && catMeta.latestCostPrice > 0 ? (
+                                                                                    recordedCost ? (
+                                                                                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
+                                                                                            <i className="fas fa-check-circle"></i> Modal {formatRupiah(catMeta.latestCostPrice)} sudah tercatat di Kas Keluar
+                                                                                        </span>
+                                                                                    ) : (
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            disabled={isSaving}
+                                                                                            onClick={() => handleRecordModalCostOut(selectedOrder, group.unitName, part.name, catMeta.latestCostPrice)}
+                                                                                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold shadow-xs transition"
+                                                                                        >
+                                                                                            <i className="fas fa-arrow-circle-up"></i> Catat Modal Keluar ke Kas ({formatRupiah(catMeta.latestCostPrice)})
+                                                                                        </button>
+                                                                                    )
+                                                                                ) : (
+                                                                                    <span className="text-[10px] text-slate-400 italic">
+                                                                                        <i className="fas fa-info-circle mr-1"></i>Harga modal belum tercatat di Data Sparepart (catat manual di Arus Kas jika perlu).
+                                                                                    </span>
+                                                                                )}
+                                                                            </div>
+                                                                        )}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+
+                                                <div className="flex flex-wrap gap-2 pt-1">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => addPartToGroup(gIdx, 'sparepart')}
+                                                        className="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold"
+                                                    >
+                                                        + Tambah Sparepart
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => addPartToGroup(gIdx, 'jasa')}
+                                                        className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-bold"
+                                                    >
+                                                        + Tambah Jasa
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+
+                                    <div className="bg-slate-900 text-white rounded-xl px-4 py-3 flex justify-between items-center">
+                                        <span className="text-xs font-bold uppercase tracking-wider">Total Tagihan Gabungan:</span>
+                                        <span className="text-base sm:text-lg font-black">{formatRupiah(grandTotal)}</span>
+                                    </div>
+                                </div>
+
+                                {isAdmin && isEditingExistingOrder && relatedClientOrders.length > 0 && (
+                                    <div className="border-t border-slate-200 pt-4 space-y-2">
+                                        <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                                            <i className="fas fa-history mr-1"></i>Riwayat Kunjungan & Invoice Lainnya (Klien Ini)
+                                        </p>
+                                        <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                                            {relatedClientOrders.map(ro => (
+                                                <div key={ro.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap justify-between items-center gap-2 text-xs">
+                                                    <div>
+                                                        <p className="font-bold text-slate-800">
+                                                            {ro.date} • {ro.order_id_text || '-'} <span className={`ml-1 px-1.5 py-0.5 rounded text-[9px] border ${getStatusBadgeClass(ro.status)}`}>{ro.status}</span>
+                                                        </p>
+                                                        <p className="text-[11px] text-slate-500">{ro.unit || '-'} • {formatRupiah(getOrderTotal(ro))}</p>
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5">
+                                                        <a href={generateInvoiceLink(ro.id)} target="_blank" rel="noreferrer" className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-red-300 text-[11px] font-bold text-slate-700">
+                                                            Invoice
+                                                        </a>
+                                                        <button type="button" onClick={() => copyText(generateInvoiceLink(ro.id), `Link Invoice ${ro.date} disalin!`)} className="px-2 py-1 rounded-lg bg-red-50 text-red-700 text-[11px] font-bold">
+                                                            Copy
+                                                        </button>
+                                                        <button type="button" onClick={() => openEditOrder(ro)} className="px-2 py-1 rounded-lg bg-slate-800 text-white text-[11px] font-bold">
+                                                            Buka
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {isAdmin && isEditingExistingOrder && (
+                                            <>
+                                                {buildClientChatWaUrl(selectedOrder) && (
+                                                    <a href={buildClientChatWaUrl(selectedOrder)} target="_blank" rel="noreferrer" className="px-2.5 py-2 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+                                                        <i className="fab fa-whatsapp mr-1"></i>Chat Klien
+                                                    </a>
+                                                )}
+                                                {buildClientInvoiceWaUrl(selectedOrder) && (
+                                                    <a href={buildClientInvoiceWaUrl(selectedOrder)} target="_blank" rel="noreferrer" className="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">
+                                                        <i className="fab fa-whatsapp mr-1"></i>{selectedOrder.status === 'Penawaran' ? 'Kirim Penawaran' : 'Kirim Invoice'}
+                                                    </a>
+                                                )}
+                                                <button type="button" onClick={() => copyText(generateInvoiceLink(selectedOrder.id), 'Link dokumen disalin!')} className="px-2.5 py-2 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold">
+                                                    <i className="fas fa-link mr-1"></i>Copy Link
+                                                </button>
+                                                <button type="button" onClick={() => handleDeleteOrder(selectedOrder.id)} className="px-2.5 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 text-xs font-bold">
+                                                    <i className="fas fa-trash"></i>
+                                                </button>
+                                            </>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-3 ml-auto">
+                                        {saveSuccessBadge && (
+                                            <span className="text-xs font-bold text-emerald-600 fade-in">
+                                                <i className="fas fa-check-circle mr-1"></i>Tersimpan!
+                                            </span>
+                                        )}
+                                        <button type="submit" disabled={isSaving} className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold shadow">
+                                            {isSaving ? 'Menyimpan...' : hasOrderDateChanged && splitOnDateChange ? 'Simpan & Buat Invoice Baru' : 'Simpan Perubahan'}
+                                        </button>
+                                    </div>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+                );
+            };
+
             if (isInitialLoading) {
                 return (
                     <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 gap-4">
@@ -1853,7 +2782,8 @@
 
             if (publicInvoiceOrder) {
                 const isPenawaran = publicInvoiceOrder.status === 'Penawaran';
-                const parts = publicInvoiceOrder.order_parts || [];
+                const invoiceGroups = groupOrderPartsByUnit(publicInvoiceOrder).filter(g => (g.parts || []).length > 0);
+                const showGroupedHeaders = invoiceGroups.length > 1;
                 const totalBiaya = getOrderTotal(publicInvoiceOrder);
                 const formattedDate = publicInvoiceOrder.date
                     ? new Date(publicInvoiceOrder.date).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
@@ -1861,6 +2791,13 @@
 
                 return (
                     <div className="min-h-screen bg-slate-100 py-6 px-3 sm:px-6 flex flex-col items-center">
+                        {toast.show && (
+                            <div className={`fixed bottom-5 right-5 z-[100] px-4 py-3 rounded-xl shadow-lg text-xs sm:text-sm font-bold text-white flex items-center gap-2 fade-in no-print ${toast.type === 'error' ? 'bg-red-600' : 'bg-emerald-600'}`}>
+                                <i className={`fas ${toast.type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'}`}></i>
+                                <span>{toast.message}</span>
+                            </div>
+                        )}
+
                         <div id="printable-invoice" className="w-full max-w-3xl bg-white rounded-2xl shadow-lg border border-slate-200 p-6 sm:p-10">
                             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b-2 border-red-600 pb-5 mb-6 gap-4">
                                 <div>
@@ -1920,18 +2857,29 @@
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
-                                        {parts.length === 0 ? (
+                                        {invoiceGroups.length === 0 ? (
                                             <tr><td colSpan="3" className="py-4 px-4 text-center text-slate-400">Belum ada rincian item.</td></tr>
-                                        ) : parts.map((p, idx) => (
-                                            <tr key={idx}>
-                                                <td className="py-3 px-4 font-medium text-slate-800">{p.name}</td>
-                                                <td className="py-3 px-3 text-center text-slate-500">
-                                                    {Number(p.warranty_months) > 0 ? `${p.warranty_months} Bln` : '-'}
-                                                </td>
-                                                <td className="py-3 px-4 text-right font-semibold text-slate-800">
-                                                    {p.is_estimate ? (p.estimate_text || 'Estimasi') : formatRupiah(p.price)}
-                                                </td>
-                                            </tr>
+                                        ) : invoiceGroups.map((grp, gIdx) => (
+                                            <React.Fragment key={grp.gid}>
+                                                {showGroupedHeaders && (
+                                                    <tr className="bg-red-50/70 border-y border-red-100">
+                                                        <td colSpan="3" className="py-2 px-4 font-extrabold text-red-800 text-xs uppercase tracking-wide">
+                                                            {gIdx + 1}. {grp.unitName || `Alat #${gIdx + 1}`}
+                                                        </td>
+                                                    </tr>
+                                                )}
+                                                {grp.parts.map((p, idx) => (
+                                                    <tr key={`${gIdx}-${idx}`}>
+                                                        <td className={`py-3 ${showGroupedHeaders ? 'pl-7 pr-4' : 'px-4'} font-medium text-slate-800`}>{p.name}</td>
+                                                        <td className="py-3 px-3 text-center text-slate-500">
+                                                            {Number(p.warranty_months) > 0 ? `${p.warranty_months} Bln` : '-'}
+                                                        </td>
+                                                        <td className="py-3 px-4 text-right font-semibold text-slate-800">
+                                                            {p.is_estimate ? (p.estimate_text || 'Estimasi') : formatRupiah(p.price)}
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </React.Fragment>
                                         ))}
                                     </tbody>
                                 </table>
@@ -1957,12 +2905,6 @@
                                             <p className="text-xs text-slate-600 leading-relaxed">
                                                 Mohon melakukan pembayaran sesuai nominal tagihan di atas dan mengirimkan bukti transfer kepada Admin Servisika sebagai konfirmasi pelunasan.
                                             </p>
-                                        )}
-                                        {toast.show && (
-                                            <div className={`fixed bottom-5 right-5 z-[100] px-4 py-3 rounded-xl shadow-lg text-xs sm:text-sm font-bold text-white flex items-center gap-2 fade-in no-print ${toast.type === 'error' ? 'bg-red-600' : 'bg-emerald-600'}`}>
-                                                <i className={`fas ${toast.type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'}`}></i>
-                                                <span>{toast.message}</span>
-                                            </div>
                                         )}
                                         <div className="mt-2.5 p-3 rounded-xl bg-blue-50/70 border border-blue-200 flex flex-wrap items-center justify-between gap-2">
                                             <div>
@@ -2065,15 +3007,33 @@
                 );
             }
 
-            if (role === 'teknisi') {
-                const allMyOrders = orders.filter(o => o.technician_name === currentUser?.name);
-                const myActiveOrders = allMyOrders
-                    .filter(o => isOrderActive(o.status))
+            if (isTech) {
+                const todayStr = getLocalDateString(new Date());
+                const qTech = techSearch.toLowerCase().trim();
+                const allMyOrders = orders.filter(o => {
+                    if (o.technician_name !== currentUser?.name) return false;
+                    if (!qTech) return true;
+                    const partUnits = (o.order_parts || []).map(p => `${p.unit_name || ''} ${p.name || ''}`).join(' ');
+                    return `${o.customer || ''} ${o.unit || ''} ${partUnits} ${o.address || ''} ${o.issue || ''}`.toLowerCase().includes(qTech);
+                });
+
+                const myActiveUpcoming = allMyOrders
+                    .filter(o => isOrderActive(o.status) && !isOnProgressStatus(o.status) && (o.date || '') >= todayStr)
                     .sort((a, b) => (a.date || '').localeCompare(b.date || '') || extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate));
+
+                const myOverdueAndProgress = allMyOrders
+                    .filter(o => isOrderActive(o.status) && (isOnProgressStatus(o.status) || (o.date || '') < todayStr))
+                    .sort((a, b) => (b.date || '').localeCompare(a.date || '') || extractStartMinutes(a.time_estimate) - extractStartMinutes(b.time_estimate));
+
                 const myArchivedOrders = allMyOrders
                     .filter(o => isOrderArchived(o.status))
                     .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-                const displayedTechOrders = techListFilter === 'aktif' ? myActiveOrders : myArchivedOrders;
+
+                const currentTechOrders = techActiveTab === 'aktif'
+                    ? myActiveUpcoming
+                    : techActiveTab === 'terlewat'
+                        ? myOverdueAndProgress
+                        : myArchivedOrders;
 
                 return (
                     <div className="min-h-screen bg-slate-50 pb-20">
@@ -2096,51 +3056,94 @@
                             </div>
                         </header>
 
-                        <div className="max-w-3xl mx-auto px-4 pt-4">
-                            <div className="grid grid-cols-2 gap-2 bg-white p-1.5 rounded-xl border border-slate-200 shadow-sm mb-4">
-                                <button onClick={() => setTechActiveTab('tugas')} className={`py-2.5 text-xs sm:text-sm font-bold rounded-lg transition ${techActiveTab === 'tugas' ? 'bg-red-600 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}>
-                                    <i className="fas fa-clipboard-list mr-1.5"></i>Jadwal Tugas ({myActiveOrders.length})
+                        <div className="max-w-3xl mx-auto px-4 pt-4 space-y-4">
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-white p-1.5 rounded-2xl border border-slate-200 shadow-sm">
+                                <button
+                                    type="button"
+                                    onClick={() => setTechActiveTab('aktif')}
+                                    className={`py-2.5 px-2 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 ${techActiveTab === 'aktif' ? 'bg-blue-600 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}
+                                >
+                                    <i className="fas fa-calendar-check"></i>
+                                    <span>Aktif ({myActiveUpcoming.length})</span>
                                 </button>
-                                <button onClick={() => { setTechActiveTab('sparepart'); setSelectedSparepartUnit(null); }} className={`py-2.5 text-xs sm:text-sm font-bold rounded-lg transition ${techActiveTab === 'sparepart' ? 'bg-red-600 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}>
-                                    <i className="fas fa-tools mr-1.5"></i>Harga Sparepart
+                                <button
+                                    type="button"
+                                    onClick={() => setTechActiveTab('terlewat')}
+                                    className={`py-2.5 px-2 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 ${techActiveTab === 'terlewat' ? 'bg-amber-600 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}
+                                >
+                                    <i className="fas fa-clock"></i>
+                                    <span>Terlewat ({myOverdueAndProgress.length})</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setTechActiveTab('selesai')}
+                                    className={`py-2.5 px-2 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 ${techActiveTab === 'selesai' ? 'bg-slate-800 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}
+                                >
+                                    <i className="fas fa-check-double"></i>
+                                    <span>Selesai ({myArchivedOrders.length})</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => { setTechActiveTab('sparepart'); setSelectedSparepartUnit(null); }}
+                                    className={`py-2.5 px-2 text-xs font-bold rounded-xl transition flex items-center justify-center gap-1.5 ${techActiveTab === 'sparepart' ? 'bg-red-600 text-white shadow' : 'text-slate-600 hover:bg-slate-50'}`}
+                                >
+                                    <i className="fas fa-tools"></i>
+                                    <span>Sparepart</span>
                                 </button>
                             </div>
 
-                            {techActiveTab === 'tugas' ? (
+                            {techActiveTab === 'sparepart' ? (
+                                renderSparepartDirectory(false)
+                            ) : (
                                 <div className="space-y-3">
-                                    <div className="flex gap-2 bg-slate-200/70 p-1 rounded-xl">
-                                        <button
-                                            type="button"
-                                            onClick={() => setTechListFilter('aktif')}
-                                            className={`flex-1 py-2 rounded-lg text-xs font-bold transition ${techListFilter === 'aktif' ? 'bg-white text-red-700 shadow-sm' : 'text-slate-600'}`}
-                                        >
-                                            Tugas Aktif ({myActiveOrders.length})
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => setTechListFilter('selesai')}
-                                            className={`flex-1 py-2 rounded-lg text-xs font-bold transition ${techListFilter === 'selesai' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-600'}`}
-                                        >
-                                            Riwayat Selesai ({myArchivedOrders.length})
-                                        </button>
+                                    <div className="bg-white p-2.5 rounded-xl border border-slate-200 shadow-xs">
+                                        <div className="relative">
+                                            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
+                                            <input
+                                                type="text"
+                                                value={techSearch}
+                                                onChange={(e) => setTechSearch(e.target.value)}
+                                                autoComplete="off"
+                                                placeholder="Cari nama klien, unit alat, alamat..."
+                                                className="w-full pl-8 pr-3 py-2 text-xs sm:text-sm rounded-lg border border-slate-200 focus:border-red-500 outline-none"
+                                            />
+                                        </div>
                                     </div>
 
-                                    {displayedTechOrders.length === 0 ? (
+                                    {currentTechOrders.length === 0 ? (
                                         <div className="bg-white rounded-2xl p-8 text-center border border-slate-200 text-slate-400 text-sm">
-                                            {techListFilter === 'aktif' ? 'Tidak ada tugas aktif saat ini.' : 'Belum ada riwayat tugas selesai.'}
+                                            {techActiveTab === 'aktif'
+                                                ? 'Tidak ada jadwal aktif terbaru.'
+                                                : techActiveTab === 'terlewat'
+                                                    ? 'Tidak ada jadwal terlewat atau on progress.'
+                                                    : 'Belum ada riwayat tugas selesai.'}
                                         </div>
-                                    ) : displayedTechOrders.map(o => {
+                                    ) : currentTechOrders.map(o => {
                                         const archived = isOrderArchived(o.status);
-                                        const isExpanded = techExpandedOrderId === o.id;
+                                        const isOverdue = isOrderActive(o.status) && (o.date || '') < todayStr;
+                                        const unitCount = groupOrderPartsByUnit(o).filter(g => (g.unitName || '').trim() !== '').length;
+
                                         return (
                                             <div key={o.id} className={`rounded-2xl p-4 border shadow-sm transition ${archived ? 'bg-slate-100 border-slate-200 opacity-85' : 'bg-white border-slate-200'}`}>
                                                 <div className="flex justify-between items-start gap-2 mb-2">
                                                     <div>
-                                                        <p className={`font-extrabold text-base ${archived ? 'text-slate-500' : 'text-slate-900'}`}>{o.customer}</p>
+                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                            <p className={`font-extrabold text-base ${archived ? 'text-slate-500' : 'text-slate-900'}`}>{o.customer}</p>
+                                                            {isOverdue && (
+                                                                <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[9px] font-extrabold uppercase">Terlewat</span>
+                                                            )}
+                                                            {unitCount > 1 && (
+                                                                <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[9px] font-extrabold">{unitCount} Alat</span>
+                                                            )}
+                                                        </div>
                                                         <p className="text-xs text-slate-500 font-medium">{o.date} {o.time_estimate ? `• ⏰ ${o.time_estimate}` : ''}</p>
                                                     </div>
-                                                    <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${getStatusBadgeClass(o.status)}`}>{o.status}</span>
+                                                    <div className="text-right shrink-0">
+                                                        <span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${getStatusBadgeClass(o.status)}`}>{o.status}</span>
+                                                        <p className="font-black text-xs text-slate-800 mt-1">{formatRupiah(getOrderTotal(o))}</p>
+                                                    </div>
                                                 </div>
+
                                                 <div className="text-xs text-slate-600 space-y-1 mb-3">
                                                     <p><span className="font-semibold">Unit:</span> {o.unit || '-'}</p>
                                                     <p><span className="font-semibold">Kendala:</span> {o.issue || '-'}</p>
@@ -2153,24 +3156,13 @@
                                                 </div>
 
                                                 <div className="flex flex-wrap gap-2">
-                                                    {!archived && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                if (isExpanded) {
-                                                                    setTechExpandedOrderId(null);
-                                                                } else {
-                                                                    setTechExpandedOrderId(o.id);
-                                                                    setTechFormStatus(o.status || 'Proses');
-                                                                    setTechFormNotes(o.notes || '');
-                                                                }
-                                                            }}
-                                                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${isExpanded ? 'bg-slate-900 text-white' : 'bg-red-600 hover:bg-red-700 text-white shadow-sm'}`}
-                                                        >
-                                                            <i className={`fas ${isExpanded ? 'fa-chevron-up' : 'fa-tasks'} mr-1`}></i>
-                                                            {isExpanded ? 'Tutup Form Status' : 'Update Status / Laporan'}
-                                                        </button>
-                                                    )}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => openEditOrder(o)}
+                                                        className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-xs"
+                                                    >
+                                                        <i className="fas fa-edit mr-1"></i>Edit Status / Part & Spek
+                                                    </button>
                                                     {o.maps_link && (
                                                         <a href={o.maps_link} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-lg bg-blue-50 text-blue-700 text-xs font-bold border border-blue-200">
                                                             <i className="fas fa-map-marker-alt mr-1"></i>Maps
@@ -2185,68 +3177,14 @@
                                                         <i className="fas fa-file-invoice mr-1"></i>{o.status === 'Penawaran' ? 'Penawaran' : 'Invoice'}
                                                     </a>
                                                 </div>
-
-                                                {isExpanded && !archived && (
-                                                    <div className="mt-3 pt-3 border-t border-slate-200 space-y-3 fade-in">
-                                                        <div>
-                                                            <p className="text-[11px] font-bold uppercase text-slate-500 mb-1.5">Pilih Status Pengerjaan Lapangan:</p>
-                                                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                                                                {TECH_FIELD_STATUSES.map(st => (
-                                                                    <button
-                                                                        key={st.value}
-                                                                        type="button"
-                                                                        onClick={() => setTechFormStatus(st.value)}
-                                                                        className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold text-left transition ${
-                                                                            techFormStatus === st.value
-                                                                                ? 'bg-red-600 text-white border-red-600 shadow-sm'
-                                                                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-red-300'
-                                                                        }`}
-                                                                    >
-                                                                        {st.label}
-                                                                    </button>
-                                                                ))}
-                                                            </div>
-                                                        </div>
-                                                        <div>
-                                                            <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
-                                                                Catatan / Laporan Lapangan (Opsional)
-                                                            </label>
-                                                            <textarea
-                                                                rows="2"
-                                                                value={techFormNotes}
-                                                                onChange={(e) => setTechFormNotes(e.target.value)}
-                                                                autoComplete="off"
-                                                                placeholder="Cth: V-Belt putus ukuran 190J, perlu pesan part dulu / sudah normal..."
-                                                                className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-red-500 text-xs outline-none bg-white"
-                                                            ></textarea>
-                                                        </div>
-                                                        <div className="flex justify-end gap-2">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => setTechExpandedOrderId(null)}
-                                                                className="px-3.5 py-2 rounded-xl bg-slate-100 text-slate-600 text-xs font-bold"
-                                                            >
-                                                                Batal
-                                                            </button>
-                                                            <button
-                                                                type="button"
-                                                                disabled={isSaving}
-                                                                onClick={() => handleTechUpdateOrder(o.id, techFormStatus, techFormNotes)}
-                                                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow"
-                                                            >
-                                                                <i className="fas fa-check mr-1"></i>{isSaving ? 'Menyimpan...' : 'Simpan Laporan'}
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                )}
                                             </div>
                                         );
                                     })}
                                 </div>
-                            ) : (
-                                renderSparepartDirectory(false)
                             )}
                         </div>
+
+                        {renderOrderModal()}
                     </div>
                 );
             }
@@ -2383,9 +3321,10 @@
             ];
 
             const renameTargetUnits = unitSparepartCatalog.filter(u => renameTargetKeys.includes(u.unitKey));
-            const renameAffectedOrderCount = orders.filter(o => renameTargetKeys.includes(getUnitKey(o.unit))).length;
-            const isEditingExistingOrder = Boolean(selectedOrder && !selectedOrder.__isNew);
-            const hasOrderDateChanged = Boolean(isEditingExistingOrder && selectedOrder.date && editOrderDate && editOrderDate !== selectedOrder.date);
+            const renameAffectedOrderCount = orders.filter(o =>
+                renameTargetKeys.includes(getUnitKey(o.unit)) ||
+                (o.order_parts || []).some(p => renameTargetKeys.includes(getUnitKey(p.unit_name || o.unit)))
+            ).length;
             const autoShowArchived = showArchivedList || ['Lunas', 'Batal', 'Kunjungan Awal (Lanjut)'].includes(jadwalFilterStatus);
 
             return (
@@ -2581,16 +3520,7 @@
                                                 </select>
                                                 <select value={jadwalFilterStatus} onChange={(e) => { setJadwalFilterStatus(e.target.value); e.target.blur(); }} className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-slate-50 outline-none">
                                                     <option value="">Semua Status</option>
-                                                    <option value="Proses">Proses</option>
-                                                    <option value="Penawaran">Penawaran</option>
-                                                    <option value="Pending/Tunggu Sparepart">Pending/Tunggu Sparepart</option>
-                                                    <option value="Pengerjaan Lanjutan">Pengerjaan Lanjutan</option>
-                                                    <option value="Jadwal Ulang">Jadwal Ulang</option>
-                                                    <option value="Selesai (Belum Bayar)">Selesai (Belum Bayar)</option>
-                                                    <option value="Komplain (Tindak Lanjut Garansi)">Komplain (Tindak Lanjut Garansi)</option>
-                                                    <option value="Kunjungan Awal (Lanjut)">Kunjungan Awal (Lanjut)</option>
-                                                    <option value="Lunas">Lunas</option>
-                                                    <option value="Batal">Batal</option>
+                                                    {ALL_ORDER_STATUSES.map(st => <option key={st} value={st}>{st}</option>)}
                                                 </select>
                                                 <select value={jadwalFilterVendor} onChange={(e) => { setJadwalFilterVendor(e.target.value); e.target.blur(); }} className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-slate-50 outline-none">
                                                     <option value="">Semua Vendor</option>
@@ -2890,298 +3820,7 @@
                         </div>
                     )}
 
-                    {showOrderModal && (
-                        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-                            <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden my-auto max-h-[92vh] flex flex-col">
-                                <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center gap-2 shrink-0">
-                                    <div>
-                                        <h3 className="font-extrabold text-sm sm:text-base">
-                                            {isEditingExistingOrder ? `Edit Order (${selectedOrder.order_id_text || ''})` : 'Tambah Jadwal Baru'}
-                                        </h3>
-                                    </div>
-                                    <div className="flex items-center gap-1.5">
-                                        {isEditingExistingOrder && navigableOrders.length > 1 && (
-                                            <>
-                                                <button type="button" onClick={() => handleNavigateOrder(-1)} title="Jadwal Sebelumnya" className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 flex items-center justify-center text-xs">
-                                                    <i className="fas fa-chevron-left"></i>
-                                                </button>
-                                                <button type="button" onClick={() => handleNavigateOrder(1)} title="Jadwal Berikutnya" className="w-8 h-8 rounded-lg bg-slate-700 hover:bg-slate-600 flex items-center justify-center text-xs">
-                                                    <i className="fas fa-chevron-right"></i>
-                                                </button>
-                                            </>
-                                        )}
-                                        <button type="button" onClick={() => setShowOrderModal(false)} className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-red-600 flex items-center justify-center text-xs ml-1">
-                                            <i className="fas fa-times"></i>
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <form
-                                    key={isEditingExistingOrder ? selectedOrder.id : 'new-order-form'}
-                                    onSubmit={isEditingExistingOrder ? handleSaveUpdateOrder : handleCreateOrder}
-                                    autoComplete="off"
-                                    className="p-5 overflow-y-auto space-y-4 text-xs sm:text-sm"
-                                >
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                        <div>
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Status Order</label>
-                                            <select name="status" defaultValue={selectedOrder?.status || 'Proses'} onChange={(e) => e.target.blur()} className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-bold outline-none bg-white">
-                                                <option value="Proses">Proses</option>
-                                                <option value="Penawaran">Penawaran</option>
-                                                <option value="Pending/Tunggu Sparepart">Pending/Tunggu Sparepart</option>
-                                                <option value="Pengerjaan Lanjutan">Pengerjaan Lanjutan</option>
-                                                <option value="Jadwal Ulang">Jadwal Ulang</option>
-                                                <option value="Selesai (Belum Bayar)">Selesai (Belum Bayar)</option>
-                                                <option value="Komplain (Tindak Lanjut Garansi)">Komplain (Tindak Lanjut Garansi)</option>
-                                                <option value="Kunjungan Awal (Lanjut)">Kunjungan Awal (Lanjut)</option>
-                                                <option value="Lunas">Lunas</option>
-                                                <option value="Batal">Batal</option>
-                                            </select>
-                                        </div>
-                                        <div>
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Teknisi Bertugas</label>
-                                            <select name="technician" defaultValue={selectedOrder?.technician_name || 'Belum Ditugaskan'} onChange={(e) => e.target.blur()} className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-semibold outline-none bg-white">
-                                                <option value="Belum Ditugaskan">Belum Ditugaskan</option>
-                                                {technicians.map(t => <option key={t.id} value={t.name}>{t.name}</option>)}
-                                            </select>
-                                        </div>
-                                        <div>
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Tanggal Kunjungan</label>
-                                            <input
-                                                type="date"
-                                                name="date"
-                                                required
-                                                value={editOrderDate}
-                                                onChange={(e) => setEditOrderDate(e.target.value)}
-                                                className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"
-                                            />
-                                        </div>
-                                        <div>
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Estimasi Jam</label>
-                                            <input type="text" name="time_estimate" autoComplete="off" defaultValue={selectedOrder?.time_estimate || ''} placeholder="Contoh: 10:00 - 12:00" className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
-                                        </div>
-
-                                        {hasOrderDateChanged && (
-                                            <div className="sm:col-span-2 bg-amber-50 border border-amber-300 rounded-xl p-3 space-y-1.5 fade-in">
-                                                <label className="flex items-start gap-2.5 cursor-pointer">
-                                                    <input
-                                                        type="checkbox"
-                                                        checked={splitOnDateChange}
-                                                        onChange={(e) => setSplitOnDateChange(e.target.checked)}
-                                                        className="mt-0.5 w-4 h-4 accent-red-600 shrink-0"
-                                                    />
-                                                    <div className="text-xs text-amber-950">
-                                                        <p className="font-extrabold">
-                                                            Simpan tanggal awal ({selectedOrder.date}) jadi abu-abu & buat Invoice baru untuk {editOrderDate}
-                                                        </p>
-                                                        <p className="text-[11px] text-amber-800 mt-0.5">
-                                                            Jika dicentang: jadwal awal tetap tampil abu-abu di tanggal {selectedOrder.date} dengan link Invoice lamanya, dan tanggal {editOrderDate} dibuatkan jadwal + link Invoice baru tersendiri. (Hapus centang jika hanya salah ketik tanggal).
-                                                        </p>
-                                                    </div>
-                                                </label>
-                                            </div>
-                                        )}
-
-                                        <div>
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Klien / PIC</label>
-                                            <input type="text" name="customer" required autoComplete="off" defaultValue={selectedOrder?.customer || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
-                                        </div>
-                                        <div>
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">No. HP / WhatsApp</label>
-                                            <input type="text" name="phone" autoComplete="off" defaultValue={selectedOrder?.phone || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
-                                        </div>
-                                        <div className="sm:col-span-2">
-                                            <div className="flex justify-between items-center mb-1">
-                                                <label className="block text-[11px] font-bold text-slate-500 uppercase">Unit Alat</label>
-                                                {knownUnitNames.length > 0 && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setShowUnitPickerList(!showUnitPickerList)}
-                                                        className="text-[11px] font-bold text-red-600 hover:text-red-700"
-                                                    >
-                                                        <i className={`fas ${showUnitPickerList ? 'fa-chevron-up' : 'fa-list-ul'} mr-1`}></i>
-                                                        {showUnitPickerList ? 'Tutup Daftar Alat' : `Pilih dari ${knownUnitNames.length} Alat Tersedia`}
-                                                    </button>
-                                                )}
-                                            </div>
-                                            <input
-                                                type="text"
-                                                name="unit"
-                                                autoComplete="off"
-                                                value={orderUnitInput}
-                                                onChange={(e) => setOrderUnitInput(e.target.value)}
-                                                placeholder="Ketik nama alat atau klik 'Pilih dari Alat Tersedia'..."
-                                                className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:border-red-500 outline-none font-semibold"
-                                            />
-                                            {showUnitPickerList && knownUnitNames.length > 0 && (
-                                                <div className="mt-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 max-h-40 overflow-y-auto">
-                                                    <p className="text-[10px] font-bold uppercase text-slate-400 mb-1.5">
-                                                        Ketuk nama alat yang sudah ada agar ejaan seragam:
-                                                    </p>
-                                                    {filteredUnitPickerNames.length === 0 ? (
-                                                        <p className="text-[11px] text-slate-400 italic">Tidak ada yang cocok — akan tersimpan sebagai nama alat baru.</p>
-                                                    ) : (
-                                                        <div className="flex flex-wrap gap-1.5">
-                                                            {filteredUnitPickerNames.map((uName, idx) => (
-                                                                <button
-                                                                    key={idx}
-                                                                    type="button"
-                                                                    onClick={() => { setOrderUnitInput(uName); setShowUnitPickerList(false); }}
-                                                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
-                                                                        normalizeKey(orderUnitInput) === normalizeKey(uName)
-                                                                            ? 'bg-red-600 text-white border-red-600'
-                                                                            : 'bg-white text-slate-700 border-slate-200 hover:border-red-400 hover:text-red-700'
-                                                                    }`}
-                                                                >
-                                                                    {uName}
-                                                                </button>
-                                                            ))}
-                                                        </div>
-                                                    )}
-                                                </div>
-                                            )}
-                                        </div>
-                                        <div className="sm:col-span-2">
-                                            <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Vendor (Opsional)</label>
-                                            <select name="vendor_name" defaultValue={selectedOrder?.vendor_name || ''} onChange={(e) => e.target.blur()} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none bg-white">
-                                                <option value="">Bukan Vendor / Rumahan</option>
-                                                {vendors.map(v => <option key={v.id} value={v.name}>{v.name}</option>)}
-                                            </select>
-                                        </div>
-                                    </div>
-
-                                    <div>
-                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Kendala / Keluhan</label>
-                                        <input type="text" name="issue" autoComplete="off" defaultValue={selectedOrder?.issue || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
-                                    </div>
-                                    <div>
-                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Alamat Lengkap</label>
-                                        <textarea name="address" rows="2" autoComplete="off" defaultValue={selectedOrder?.address || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"></textarea>
-                                    </div>
-                                    <div>
-                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Link Google Maps</label>
-                                        <input type="text" name="maps_link" autoComplete="off" defaultValue={selectedOrder?.maps_link || ''} placeholder="https://maps.app.goo.gl/..." className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none" />
-                                    </div>
-                                    <div>
-                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Catatan Internal / Laporan Teknisi</label>
-                                        <textarea name="notes" rows="2" autoComplete="off" defaultValue={selectedOrder?.notes || ''} className="w-full px-3 py-2 rounded-xl border border-slate-300 outline-none"></textarea>
-                                    </div>
-
-                                    {isEditingExistingOrder && (
-                                        <div className="border-t border-slate-200 pt-4 space-y-2">
-                                            <div className="flex justify-between items-center">
-                                                <label className="text-xs font-extrabold uppercase text-slate-700">Rincian Jasa & Sparepart (Invoice / Penawaran)</label>
-                                                <button type="button" onClick={() => setModalParts([...modalParts, { name: '', price: 0, warranty_months: 0, is_estimate: false, estimate_text: '' }])} className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 text-xs font-bold border border-red-200">
-                                                    + Tambah Baris
-                                                </button>
-                                            </div>
-                                            {modalParts.map((part, idx) => (
-                                                <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-slate-50 p-2 rounded-xl border border-slate-200">
-                                                    <input
-                                                        type="text"
-                                                        autoComplete="off"
-                                                        value={part.name || ''}
-                                                        onChange={(e) => { const n = [...modalParts]; n[idx].name = e.target.value; setModalParts(n); }}
-                                                        placeholder="Nama Jasa / Sparepart"
-                                                        className="col-span-12 sm:col-span-5 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white outline-none"
-                                                    />
-                                                    <input
-                                                        type="text"
-                                                        autoComplete="off"
-                                                        value={part.price ?? ''}
-                                                        onChange={(e) => { const n = [...modalParts]; n[idx].price = e.target.value; setModalParts(n); }}
-                                                        placeholder="Harga (angka)"
-                                                        className="col-span-6 sm:col-span-4 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs bg-white outline-none"
-                                                    />
-                                                    <input
-                                                        type="number"
-                                                        autoComplete="off"
-                                                        value={part.warranty_months ?? 0}
-                                                        onChange={(e) => { const n = [...modalParts]; n[idx].warranty_months = e.target.value; setModalParts(n); }}
-                                                        placeholder="Grs (bln)"
-                                                        title="Garansi (Bulan)"
-                                                        className="col-span-4 sm:col-span-2 px-2 py-1.5 rounded-lg border border-slate-300 text-xs bg-white outline-none"
-                                                    />
-                                                    <button type="button" onClick={() => setModalParts(modalParts.filter((_, i) => i !== idx))} className="col-span-2 sm:col-span-1 text-rose-500 hover:text-rose-700 text-center">
-                                                        <i className="fas fa-trash text-xs"></i>
-                                                    </button>
-                                                </div>
-                                            ))}
-                                            <div className="text-right font-black text-slate-800 pt-1">
-                                                Total: {formatRupiah(modalParts.reduce((s, p) => s + parseCurrency(p.price) * ((p.price ?? '').toString().trim().startsWith('-') ? -1 : 1), 0))}
-                                            </div>
-                                        </div>
-                                    )}
-
-                                    {isEditingExistingOrder && relatedClientOrders.length > 0 && (
-                                        <div className="border-t border-slate-200 pt-4 space-y-2">
-                                            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
-                                                <i className="fas fa-history mr-1"></i>Riwayat Kunjungan & Invoice Lainnya (Klien Ini)
-                                            </p>
-                                            <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                                                {relatedClientOrders.map(ro => (
-                                                    <div key={ro.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap justify-between items-center gap-2 text-xs">
-                                                        <div>
-                                                            <p className="font-bold text-slate-800">
-                                                                {ro.date} • {ro.order_id_text || '-'} <span className={`ml-1 px-1.5 py-0.5 rounded text-[9px] border ${getStatusBadgeClass(ro.status)}`}>{ro.status}</span>
-                                                            </p>
-                                                            <p className="text-[11px] text-slate-500">{ro.unit || '-'} • {formatRupiah(getOrderTotal(ro))}</p>
-                                                        </div>
-                                                        <div className="flex items-center gap-1.5">
-                                                            <a href={generateInvoiceLink(ro.id)} target="_blank" rel="noreferrer" className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-red-300 text-[11px] font-bold text-slate-700">
-                                                                Invoice
-                                                            </a>
-                                                            <button type="button" onClick={() => copyText(generateInvoiceLink(ro.id), `Link Invoice ${ro.date} disalin!`)} className="px-2 py-1 rounded-lg bg-red-50 text-red-700 text-[11px] font-bold">
-                                                                Copy
-                                                            </button>
-                                                            <button type="button" onClick={() => openEditOrder(ro)} className="px-2 py-1 rounded-lg bg-slate-800 text-white text-[11px] font-bold">
-                                                                Buka
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                ))}
-                                            </div>
-                                        </div>
-                                    )}
-
-                                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
-                                        <div className="flex flex-wrap gap-1.5">
-                                            {isEditingExistingOrder && (
-                                                <>
-                                                    {buildClientChatWaUrl(selectedOrder) && (
-                                                        <a href={buildClientChatWaUrl(selectedOrder)} target="_blank" rel="noreferrer" className="px-2.5 py-2 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
-                                                            <i className="fab fa-whatsapp mr-1"></i>Chat Klien
-                                                        </a>
-                                                    )}
-                                                    {buildClientInvoiceWaUrl(selectedOrder) && (
-                                                        <a href={buildClientInvoiceWaUrl(selectedOrder)} target="_blank" rel="noreferrer" className="px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">
-                                                            <i className="fab fa-whatsapp mr-1"></i>{selectedOrder.status === 'Penawaran' ? 'Kirim Penawaran' : 'Kirim Invoice'}
-                                                        </a>
-                                                    )}
-                                                    <button type="button" onClick={() => copyText(generateInvoiceLink(selectedOrder.id), 'Link dokumen disalin!')} className="px-2.5 py-2 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold">
-                                                        <i className="fas fa-link mr-1"></i>Copy Link
-                                                    </button>
-                                                    <button type="button" onClick={() => handleDeleteOrder(selectedOrder.id)} className="px-2.5 py-2 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 text-xs font-bold">
-                                                        <i className="fas fa-trash"></i>
-                                                    </button>
-                                                </>
-                                            )}
-                                        </div>
-                                        <div className="flex items-center gap-3 ml-auto">
-                                            {saveSuccessBadge && (
-                                                <span className="text-xs font-bold text-emerald-600 fade-in">
-                                                    <i className="fas fa-check-circle mr-1"></i>Tersimpan!
-                                                </span>
-                                            )}
-                                            <button type="submit" disabled={isSaving} className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-bold shadow">
-                                                {isSaving ? 'Menyimpan...' : hasOrderDateChanged && splitOnDateChange ? 'Simpan & Buat Invoice Baru' : 'Simpan Perubahan'}
-                                            </button>
-                                        </div>
-                                    </div>
-                                </form>
-                            </div>
-                        </div>
-                    )}
+                    {renderOrderModal()}
 
                     {showRenameUnitModal && (
                         <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
@@ -3376,24 +4015,24 @@
                     )}
 
                     {showSparepartModal && (
-                        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
-                            <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden fade-in">
-                                <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center">
-                                    <h3 className="font-extrabold text-sm">{editingSparepart?.id ? 'Edit Data Sparepart & Catatan Admin' : 'Tambah Data Sparepart / Catatan Admin'}</h3>
+                        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+                            <div className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden my-auto max-h-[92vh] flex flex-col fade-in">
+                                <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center shrink-0">
+                                    <h3 className="font-extrabold text-sm">{editingSparepart?.id ? 'Edit Data Sparepart' : 'Tambah Data Sparepart'}</h3>
                                     <button onClick={() => setShowSparepartModal(false)} className="text-slate-400 hover:text-white"><i className="fas fa-times"></i></button>
                                 </div>
                                 <form
                                     key={editingSparepart ? (editingSparepart.id || `${editingSparepart.unit_name}-${editingSparepart.part_name}`) : 'new-sp'}
                                     onSubmit={handleSaveSparepart}
                                     autoComplete="off"
-                                    className="p-5 space-y-4"
+                                    className="p-5 overflow-y-auto space-y-3.5"
                                 >
                                     <div>
                                         <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Alat / Kategori Unit</label>
                                         <input type="text" name="unit_name" required autoComplete="off" defaultValue={editingSparepart?.unit_name || ''} placeholder="Contoh: Treadmill Kettler Pacer / Twen" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none" />
                                     </div>
                                     <div>
-                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Sparepart / Penggantian</label>
+                                        <label className="block text-[11px] font-bold text-slate-500 uppercase mb-1">Nama Sparepart</label>
                                         <input type="text" name="part_name" required autoComplete="off" defaultValue={editingSparepart?.part_name || ''} placeholder="Contoh: V-Belt / Inverter / Running Belt" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm outline-none" />
                                     </div>
                                     <div>
@@ -3410,13 +4049,41 @@
                                             className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm font-bold outline-none"
                                         />
                                     </div>
-                                    <div className="bg-amber-50 p-3 rounded-xl border border-amber-200">
-                                        <label className="block text-[11px] font-bold text-amber-800 uppercase mb-1">
-                                            <i className="fas fa-lock mr-1"></i>Deskripsi / Catatan Khusus Admin
+
+                                    <div className="bg-blue-50 p-3 rounded-xl border border-blue-200 space-y-1.5">
+                                        <label className="block text-[11px] font-bold text-blue-800 uppercase">
+                                            <i className="fas fa-wrench mr-1"></i>Kotak 1: Spek / Deskripsi Part (Admin & Teknisi)
                                         </label>
-                                        <p className="text-[10px] text-amber-700 mb-1.5">Hanya bisa dilihat oleh Admin (tidak akan muncul di halaman Teknisi).</p>
-                                        <textarea name="admin_notes" rows="3" autoComplete="off" defaultValue={editingSparepart?.admin_notes || ''} placeholder="Misal: Torindo / Acron, ukuran 190J, harga modal, nama supplier..." className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-white text-xs outline-none"></textarea>
+                                        <p className="text-[10px] text-blue-700">Tampil untuk Admin & Teknisi (tidak tampil di Invoice klien). Isi ukuran, kode part, atau merek.</p>
+                                        <textarea name="tech_specs" rows="2" autoComplete="off" defaultValue={editingSparepart?.tech_specs || ''} placeholder="Misal: Ukuran 190J, 7 alur, merek Torindo / Acron..." className="w-full px-3 py-2 rounded-lg border border-blue-300 bg-white text-xs outline-none"></textarea>
                                     </div>
+
+                                    <div className="bg-amber-50 p-3 rounded-xl border border-amber-200 space-y-2.5">
+                                        <div>
+                                            <label className="block text-[11px] font-bold text-amber-800 uppercase mb-1">
+                                                <i className="fas fa-lock mr-1"></i>Kotak 2: Harga Modal & Catatan Admin (Rahasia)
+                                            </label>
+                                            <p className="text-[10px] text-amber-700">Hanya terlihat oleh Admin. Jika Harga Modal diisi, tombol "Catat Modal Keluar ke Kas" akan aktif di Edit Order.</p>
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold text-amber-900 uppercase mb-1">Harga Modal Beli (Rp) — Opsional</label>
+                                            <input
+                                                type="text"
+                                                inputMode="numeric"
+                                                name="cost_price"
+                                                autoComplete="off"
+                                                defaultValue={editingSparepart?.cost_price ? formatNumberStr(editingSparepart.cost_price) : ''}
+                                                onInput={(e) => { e.target.value = formatNumberStr(e.target.value); }}
+                                                placeholder="Contoh: 250000"
+                                                className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-white text-xs font-bold outline-none"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[10px] font-bold text-amber-900 uppercase mb-1">Catatan Supplier / Link Beli</label>
+                                            <textarea name="admin_notes" rows="2" autoComplete="off" defaultValue={editingSparepart?.admin_notes || ''} placeholder="Misal: Beli di toko LTC Glodok / supplier Pak X..." className="w-full px-3 py-2 rounded-lg border border-amber-300 bg-white text-xs outline-none"></textarea>
+                                        </div>
+                                    </div>
+
                                     <button type="submit" disabled={isSaving} className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm shadow">
                                         {isSaving ? 'Menyimpan...' : 'Simpan Data Sparepart'}
                                     </button>
@@ -3498,9 +4165,9 @@
                     )}
 
                     {showBulkModal && (
-                        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4">
-                            <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
-                                <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center">
+                        <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-3 sm:p-4">
+                            <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+                                <div className="px-5 py-4 bg-slate-900 text-white flex justify-between items-center shrink-0">
                                     <h3 className="font-extrabold text-sm">Input Massal Jadwal (Teks WA / OCR Gambar)</h3>
                                     <button onClick={() => setShowBulkModal(false)} className="text-slate-400 hover:text-white"><i className="fas fa-times"></i></button>
                                 </div>
@@ -3519,7 +4186,7 @@
                                                 value={bulkText}
                                                 onChange={(e) => setBulkText(e.target.value)}
                                                 autoComplete="off"
-                                                placeholder={"Nama: Pak Budi\nHP: 0812xxx\nTanggal: 04/12/2026\nEstimasi: 10:00 - 12:00\nUnit: Treadmill Kettler\nKendala: Error E01\nAlamat: Sunter Jakarta Utara"}
+                                                placeholder={"Nama: Pak Budi\nHP: 0812xxx\nTanggal: 09/12/2026\nEstimasi: 10:00 - 12:00\nUnit: Treadmill Kettler\nKendala: Error E01\nAlamat: Sunter Jakarta Utara"}
                                                 className="w-full p-3 rounded-xl border border-slate-300 text-xs font-mono outline-none"
                                             ></textarea>
                                             <button type="button" onClick={parseTextToOrders} className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm">
@@ -3528,19 +4195,74 @@
                                         </>
                                     ) : (
                                         <>
-                                            <p className="text-xs font-bold text-slate-700">Ditemukan {parsedOrders.length} jadwal siap disimpan:</p>
-                                            <div className="space-y-2 max-h-72 overflow-y-auto">
+                                            <div className="flex flex-wrap justify-between items-center gap-2">
+                                                <p className="text-xs font-bold text-slate-700">Ditemukan {parsedOrders.length} jadwal — pilih Teknisi langsung sebelum simpan:</p>
+                                            </div>
+                                            <div className="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
                                                 {parsedOrders.map((po, idx) => (
-                                                    <div key={po.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs space-y-1">
-                                                        <p className="font-bold text-slate-900">{idx + 1}. {po.customer || 'Tanpa Nama'} ({po.date})</p>
-                                                        <p className="text-slate-600">{po.unit} — {po.issue}</p>
-                                                        <p className="text-slate-500">{po.address}</p>
+                                                    <div key={po.id} className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs space-y-2.5">
+                                                        <div className="flex justify-between items-start gap-2">
+                                                            <div>
+                                                                <p className="font-black text-slate-900 text-sm">{idx + 1}. {po.customer || 'Tanpa Nama'}</p>
+                                                                <p className="text-[11px] text-slate-500">{po.phone || '-'} • {po.address || '-'}</p>
+                                                                {po.issue && <p className="text-[11px] text-slate-600 mt-0.5"><span className="font-semibold">Kendala:</span> {po.issue}</p>}
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setParsedOrders(prev => prev.filter(item => item.id !== po.id))}
+                                                                className="text-rose-500 hover:text-rose-700 p-1"
+                                                                title="Hapus baris ini"
+                                                            >
+                                                                <i className="fas fa-trash text-xs"></i>
+                                                            </button>
+                                                        </div>
+                                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                                            <div>
+                                                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-0.5">Teknisi</label>
+                                                                <select
+                                                                    value={po.technician_name || 'Belum Ditugaskan'}
+                                                                    onChange={(e) => {
+                                                                        const val = e.target.value;
+                                                                        setParsedOrders(prev => prev.map((item, i) => i === idx ? { ...item, technician_name: val } : item));
+                                                                        e.target.blur();
+                                                                    }}
+                                                                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-bold text-xs outline-none"
+                                                                >
+                                                                    <option value="Belum Ditugaskan">Belum Ditugaskan</option>
+                                                                    {technicians.map(t => <option key={t.id} value={t.name}>{t.name}</option>)}
+                                                                </select>
+                                                            </div>
+                                                            <div>
+                                                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-0.5">Tanggal</label>
+                                                                <input
+                                                                    type="date"
+                                                                    value={po.date || ''}
+                                                                    onChange={(e) => {
+                                                                        const val = e.target.value;
+                                                                        setParsedOrders(prev => prev.map((item, i) => i === idx ? { ...item, date: val } : item));
+                                                                    }}
+                                                                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs outline-none"
+                                                                />
+                                                            </div>
+                                                            <div>
+                                                                <label className="block text-[10px] font-bold text-slate-500 uppercase mb-0.5">Unit Alat</label>
+                                                                <input
+                                                                    type="text"
+                                                                    value={po.unit || ''}
+                                                                    onChange={(e) => {
+                                                                        const val = e.target.value;
+                                                                        setParsedOrders(prev => prev.map((item, i) => i === idx ? { ...item, unit: val } : item));
+                                                                    }}
+                                                                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs outline-none"
+                                                                />
+                                                            </div>
+                                                        </div>
                                                     </div>
                                                 ))}
                                             </div>
                                             <div className="flex gap-2">
                                                 <button type="button" onClick={() => setBulkStep('input')} className="flex-1 py-2.5 rounded-xl bg-slate-100 text-slate-700 font-bold text-xs">Kembali Edit Teks</button>
-                                                <button type="button" onClick={handleSaveBulkOrders} disabled={isSaving} className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs">
+                                                <button type="button" onClick={handleSaveBulkOrders} disabled={isSaving || parsedOrders.length === 0} className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs">
                                                     {isSaving ? 'Menyimpan...' : `Simpan ${parsedOrders.length} Jadwal`}
                                                 </button>
                                             </div>
